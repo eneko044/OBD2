@@ -134,16 +134,20 @@ class PhoneSensors(private val ctx: Context) {
     fun start(locationAllowed: Boolean) {
         if (running) return
         running = true
-        sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_GAME) }
-        sm?.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let { sm.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        val m = sm
+        if (m != null) {
+            m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { m.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_GAME) }
+            m.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let { m.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        }
         if (locationAllowed) startGps()
     }
 
     @SuppressLint("MissingPermission")
     fun startGps() {
         try {
-            if (lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, locListener, Looper.getMainLooper())
+            val l = lm ?: return
+            if (l.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                l.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, locListener, Looper.getMainLooper())
             }
         } catch (e: SecurityException) {
         } catch (e: IllegalArgumentException) {

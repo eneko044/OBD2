@@ -68,7 +68,7 @@ Segunda app del repositorio (módulo `dyno`): un **banco de potencia** con el mi
 Mide la aceleración del coche en una marcha a fondo y, con la masa, calcula potencia y par como un banco
 de inercia. Vale para cualquier coche con OBD2 (gasolina o diésel, CAN o línea K).
 
-**APK:** [`release/DynoOBD.apk`](release/DynoOBD.apk) (también se genera en cada push en GitHub Actions, artefacto *DynoOBD-apk*).
+**APK:** se compila en cada push en GitHub Actions (workflow *Compilar APK* → artefacto **DynoOBD-apk**, un .zip con la APK dentro). Android 8.0 o superior; se instala al lado de Toledo OBD sin sustituirla.
 
 ## Cómo mide
 

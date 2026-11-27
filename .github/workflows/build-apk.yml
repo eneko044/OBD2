@@ -7,6 +7,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -27,3 +29,13 @@ jobs:
         with:
           name: DynoOBD-apk
           path: dyno/build/outputs/apk/release/dyno-release.apk
+      # En la rama de Dyno OBD, la APK compilada se guarda en release/ para poder descargarla directamente.
+      - name: Guardar APK de Dyno OBD en release/
+        if: github.ref == 'refs/heads/ccr-f2e65f2d-p6uz9n'
+        run: |
+          cp dyno/build/outputs/apk/release/dyno-release.apk release/DynoOBD.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release/DynoOBD.apk
+          git commit -m "APK de Dyno OBD compilada [skip ci]" || exit 0
+          git push

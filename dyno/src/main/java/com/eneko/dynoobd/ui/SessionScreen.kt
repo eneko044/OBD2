@@ -186,9 +186,17 @@ private fun PrepStep(vm: DynoViewModel, ui: SessionUi, live: LiveValues, gps: Gp
         Spacer(Modifier.height(8.dp))
         CHECKS.forEach { (k, t) -> CheckRow(t, ui.checklist[k] == true) { vm.setChecklist(k, it) } }
     }
-    Panel(title = "Velocidad máxima de tu tramo") {
+    var length by remember { mutableStateOf(ui.roadLength.toDouble()) }
+    Panel(title = "Tu tramo") {
         NumberField("Velocidad máxima segura y legal", maxKmh, { it?.let { v -> maxKmh = v; vm.setCoast(v.roundToInt().coerceIn(40, 250), ui.coastTo) } }, Modifier.fillMaxWidth(), suffix = "km/h")
         Dim("La app la usa para elegir las pruebas y te avisa por voz si la pasas.", size = 13)
+        Spacer(Modifier.height(8.dp))
+        NumberField("Metros de recta llana que tienes", length, { it?.let { m -> length = m; vm.setRoadLength(m.roundToInt().coerceIn(80, 5000)) } }, Modifier.fillMaxWidth(), suffix = "m")
+        Dim(
+            "Mídelo con Google Maps (clic derecho o mantener pulsado → «Medir distancia»). Las pruebas se adaptan: " +
+                "con 250-400 m basta para hacer los tirones en 2.ª y deceleraciones cortas.",
+            size = 13,
+        )
     }
     Panel(title = "Comprobaciones automáticas") {
         val coolant = live[ObdPid.COOLANT]
@@ -280,19 +288,18 @@ private fun AmbientStep(vm: DynoViewModel, ui: SessionUi) {
 @Composable
 private fun CalibrateStep(vm: DynoViewModel, ui: SessionUi) {
     val recording = ui.recordingKind == RunKind.SPEED_CAL
-    val veh = vm.selectedProfile
     Panel(title = "Marcha de los tirones") {
         ChoiceRow((1..6).toList(), ui.gear, { "${it}ª" }) { vm.setGear(it) }
         Spacer(Modifier.height(6.dp))
         Dim(
-            "Recomendada: la 3.ª (en coches lentos o con OBD lento, la 4.ª). Más corta = tirón más corto y más error; " +
-                "más larga = más velocidad al final. El tirón debe terminar por debajo de ${ui.coastFrom} km/h.",
+            "Con poca recta o límite de 80-90 km/h, la 2.ª. Si tienes sitio (circuito), la 3.ª mide algo mejor. " +
+                "La app ajusta el final del tirón para no pasar de ${ui.coastFrom} km/h y que quepa en tus ${ui.roadLength} m.",
             size = 13,
         )
     }
     Panel(title = "Calibrar la velocidad") {
         Steps(
-            "Mete la ${ui.gear}.ª y ve a velocidad constante, entre 40 y 80 km/h, en llano.",
+            "Mete la ${ui.gear}.ª y ve a velocidad constante, entre 30 y 70 km/h, en llano.",
             "Pulsa EMPEZAR y mantén el acelerador quieto unos 10 segundos.",
             "La app avisa cuando lo tenga. Así sabe la velocidad exacta (GPS) a cada rpm en esa marcha.",
         )
@@ -309,14 +316,8 @@ private fun CalibrateStep(vm: DynoViewModel, ui: SessionUi) {
                 val top = c.kmhPer1000 * ui.rpmEnd / 1000
                 KeyValue("${c.gear ?: "?"}ª (${c.source})", "${fmt(c.kmhPer1000, 2)} km/h /1000 rpm")
                 Dim("A ${ui.rpmEnd} rpm: ${top.roundToInt()} km/h" + if (top > ui.coastFrom) " — más que tu máximo: usa una marcha más corta o termina antes" else "", size = 13)
-                if (top > ui.coastFrom) Body("Para no pasar de ${ui.coastFrom} km/h termina a ${(ui.coastFrom / c.kmhPer1000 * 1000 / 100).toInt() * 100} rpm.", color = Dash.Amber, size = 14)
             }
-            if (veh != null && ui.cals.any { (it.kmhPer1000 * ui.rpmEnd / 1000) > ui.coastFrom }) {
-                TextButton(onClick = {
-                    val c = ui.cals.last()
-                    vm.setRpmRange(ui.rpmStart, ((ui.coastFrom / c.kmhPer1000 * 1000) / 100).toInt() * 100)
-                }) { Text("Limitar el tirón a esa velocidad", fontFamily = Rajdhani, color = Dash.RedSoft) }
-            }
+            vm.pullPlan()?.let { p -> PullPlanText(p, ui.roadLength) }
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -331,18 +332,30 @@ private fun CalibrateStep(vm: DynoViewModel, ui: SessionUi) {
 private fun CoastStep(vm: DynoViewModel, ui: SessionUi) {
     val recording = ui.recordingKind == RunKind.COASTDOWN
     var from by remember { mutableStateOf(ui.coastFrom.toDouble()) }
+    var to by remember(ui.coastTo) { mutableStateOf(ui.coastTo.toDouble()) }
+    val plan = vm.coastPlan()
     Panel(title = "Deceleración en punto muerto") {
         Body("Mide cuánto frenan el aire y los neumáticos. Hace falta para saber cuánta potencia se va en vencerlos durante el tirón.", size = 14)
+        Spacer(Modifier.height(8.dp))
+        Body(
+            if (plan.fits) "En tus ${ui.roadLength} m cabe de ${ui.coastFrom} a ${ui.coastTo} km/h (unos ${plan.distanceM.roundToInt()} m). " +
+                "Con tramos cortos haz 4 (2 en cada sentido): se suman todos."
+            else "Tu recta es muy corta para esto. Puedes saltarlo (se usan valores típicos y el margen de error sube un poco) o hacerlo en otra carretera.",
+            color = if (plan.fits) Dash.Text else Dash.Amber, size = 14,
+        )
         Spacer(Modifier.height(8.dp))
         Steps(
             "Pulsa EMPEZAR y acelera hasta pasar de ${ui.coastFrom} km/h.",
             "Cuando la app diga «punto muerto», pon punto muerto (N) y suelta embrague, gas y freno. Volante recto.",
-            "Deja que el coche baje solo hasta ${ui.coastTo} km/h. Entonces ya puedes frenar.",
+            "Deja que el coche baje solo hasta ${ui.coastTo} km/h (la app avisa). Entonces ya puedes frenar.",
             "Repite en sentido contrario por el mismo tramo.",
         )
         Spacer(Modifier.height(8.dp))
-        NumberField("Desde", from, { it?.let { v -> from = v; vm.setCoast(v.roundToInt().coerceIn(50, 250), ui.coastTo) } }, Modifier.fillMaxWidth(), suffix = "km/h")
-        Dim("Cuanto más alta, mejor se mide el aire. Sin pasar el límite.", size = 13)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumberField("Desde", from, { it?.let { v -> from = v; vm.setCoast(v.roundToInt().coerceIn(30, 250), ui.coastTo) } }, Modifier.weight(1f), suffix = "km/h")
+            NumberField("Hasta", to, { it?.let { v -> to = v; vm.setCoastTo(v.roundToInt().coerceIn(10, 200)) } }, Modifier.weight(1f), suffix = "km/h")
+        }
+        Dim("Cuanto más rango de velocidad, mejor se separan aire y rodadura. Sin pasar el límite.", size = 13)
     }
     StatusBanner(ui.status, ui.hot && recording)
     if (recording) {
@@ -403,6 +416,7 @@ private fun PullsStep(vm: DynoViewModel, ui: SessionUi, diag: Boolean) {
                 else "Empieza bajo (1500 rpm) para tener toda la curva y termina 200-300 rpm antes del corte.",
                 size = 13,
             )
+            vm.pullPlan()?.let { p -> PullPlanText(p, ui.roadLength) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Body("Preparar el siguiente solo (sin tocar el móvil)", modifier = Modifier.weight(1f), size = 14)
                 Switch(checked = ui.autoRearm, onCheckedChange = vm::setAutoRearm, colors = SwitchDefaults.colors(checkedTrackColor = Dash.Red))
@@ -454,4 +468,16 @@ private fun PullsStep(vm: DynoViewModel, ui: SessionUi, diag: Boolean) {
     if (validMain >= 1) {
         PrimaryButton(if (ui.analyzing) "Calculando…" else "Ver resultado", vm::finish, enabled = !recording && !ui.analyzing, color = Dash.Green.copy(alpha = 0.85f))
     }
+}
+
+/** Cuánta recta ocupa el tirón planeado. */
+@Composable
+private fun PullPlanText(p: com.eneko.dyno.core.physics.RoadPlanner.PullPlan, roadLength: Int) {
+    val fits = p.totalM <= roadLength
+    Body(
+        "Tirón de ${p.rpmFrom.roundToInt()} a ${p.rpmTo.roundToInt()} rpm (${p.kmhFrom.roundToInt()}→${p.kmhTo.roundToInt()} km/h): " +
+            "unos ${p.pullM.roundToInt()} m + ${p.brakeM.roundToInt()} m para frenar = ${p.totalM.roundToInt()} m de tus $roadLength m." +
+            (p.limitedBy?.let { " Recortado por $it." } ?: ""),
+        color = if (fits) Dash.Green else Dash.Amber, size = 14,
+    )
 }

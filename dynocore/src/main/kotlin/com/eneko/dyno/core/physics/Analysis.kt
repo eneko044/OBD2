@@ -48,7 +48,15 @@ data class CoastRun(
     val points: Int,
     val speedSource: String,
     val neutralOk: Boolean,
-)
+    /** Puntos (velocidad m/s, deceleración m/s²) para el ajuste conjunto de todas las deceleraciones. */
+    val vs: DoubleArray = DoubleArray(0),
+    val decs: DoubleArray = DoubleArray(0),
+    /** Peso de cada punto (las muestras suavizadas están correlacionadas: valen menos que independientes). */
+    val weight: Double = 1.0,
+) {
+    /** Tramo corto: a y c no se pueden separar con este tramo solo ([c] es NaN y [a] es la deceleración media). */
+    val short: Boolean get() = c.isNaN()
+}
 
 /** Resistencia al avance F(v) = f0 + f2·v² (N, v en m/s). */
 data class RoadLoad(
@@ -59,8 +67,20 @@ data class RoadLoad(
     val cdA: Double,
     val crr: Double,
     val note: String,
+    /** Masa efectiva en punto muerto y covarianza de (a, c) en unidades de deceleración. */
+    val mEff: Double = 1.0,
+    val varA: Double = 0.0,
+    val varC: Double = 0.0,
+    val covAC: Double = 0.0,
 ) {
     fun force(v: Double) = f0 + f2 * v * v
+
+    /** Incertidumbre relativa (1 sigma) de la resistencia a la velocidad v. */
+    fun relUnc(v: Double): Double {
+        val v2 = v * v
+        val variance = varA + v2 * v2 * varC + 2 * v2 * covAC
+        return mEff * kotlin.math.sqrt(kotlin.math.max(0.0, variance)) / force(v)
+    }
 }
 
 data class PullResult(
@@ -358,28 +378,35 @@ object Analysis {
             var j = i
             while (j + 1 < t.size && ok[j + 1] && t[j + 1] - t[j] < 3.0) j++
             // Se recortan los bordes (al pisar el embrague o el freno la deceleración cambia).
-            val a0 = t[i] + 1.0
-            val a1 = t[j] - 1.0
+            val a0 = t[i] + 0.8
+            val a1 = t[j] - 0.8
             val idx = (i..j).filter { t[it] in a0..a1 }
-            if (idx.size >= 8) {
+            if (idx.size >= 6) {
                 val vFrom = sm.y[idx.first()]
                 val vTo = sm.y[idx.last()]
-                if ((vFrom - vTo) * 3.6 >= 20) {
+                val dur = t[idx.last()] - t[idx.first()]
+                // Vale un tramo corto (10 km/h, unos 150-300 m): las deceleraciones se ajustan todas juntas.
+                if ((vFrom - vTo) * 3.6 >= 10 && dur >= 4) {
                     val vv = idx.map { sm.y[it] }.toDoubleArray()
                     val dec = idx.map { -sm.dy[it] }.toDoubleArray()
-                    val fit = Linear.leastSquares(listOf(DoubleArray(vv.size) { 1.0 }, DoubleArray(vv.size) { vv[it] * vv[it] }), dec)
-                    if (fit != null) {
-                        val rms = sqrt(dec.indices.sumOf { val e = dec[it] - fit[0] - fit[1] * vv[it] * vv[it]; e * e } / dec.size)
-                        // En punto muerto las rpm no siguen a la velocidad
-                        val rpmIn = rpmT.indices.filter { rpmT[it] in t[i]..t[j] }.map { rpmV[it] }
-                        val neutral = rpmIn.isEmpty() || (Stats.std(rpmIn) < 200 && Stats.mean(rpmIn) < 1400)
-                        runs += CoastRun(
-                            recId = r.id, tStart = t[idx.first()], tEnd = t[idx.last()],
-                            bearing = bearingIn(r, t[idx.first()], t[idx.last()]),
-                            vFromKmh = vFrom * 3.6, vToKmh = vTo * 3.6, a = fit[0], c = fit[1], rms = rms,
-                            points = idx.size, speedSource = src, neutralOk = neutral,
-                        )
-                    }
+                    val wide = (vFrom - vTo) * 3.6 >= 25
+                    val fit = if (wide) Linear.leastSquares(listOf(DoubleArray(vv.size) { 1.0 }, DoubleArray(vv.size) { vv[it] * vv[it] }), dec) else null
+                    val aFit = fit?.get(0) ?: dec.average()
+                    val cFit = fit?.get(1) ?: Double.NaN
+                    val rms = sqrt(dec.indices.sumOf { val e = dec[it] - aFit - (if (cFit.isNaN()) 0.0 else cFit * vv[it] * vv[it]); e * e } / dec.size)
+                    // En punto muerto las rpm no siguen a la velocidad
+                    val rpmIn = rpmT.indices.filter { rpmT[it] in t[i]..t[j] }.map { rpmV[it] }
+                    val neutral = rpmIn.isEmpty() || (Stats.std(rpmIn) < 200 && Stats.mean(rpmIn) < 1400)
+                    val rate = (idx.size - 1) / max(dur, 0.1)
+                    val sigma = if (src == "GPS") 0.035 else 0.05
+                    val corr = max(1.0, 2 * hw * rate)
+                    runs += CoastRun(
+                        recId = r.id, tStart = t[idx.first()], tEnd = t[idx.last()],
+                        bearing = bearingIn(r, t[idx.first()], t[idx.last()]),
+                        vFromKmh = vFrom * 3.6, vToKmh = vTo * 3.6, a = aFit, c = cFit, rms = rms,
+                        points = idx.size, speedSource = src, neutralOk = neutral,
+                        vs = vv, decs = dec, weight = 1 / (sigma * sigma * corr),
+                    )
                 }
             }
             i = j + 1
@@ -399,41 +426,82 @@ object Analysis {
         return Stats.meanBearing(sel.toDoubleArray())
     }
 
+    /**
+     * Resistencia al avance a partir de todas las deceleraciones juntas. Se parte de valores
+     * típicos (Cx·S y rodadura) con su margen, y los datos los corrigen tanto como permitan:
+     * con una deceleración larga en los dos sentidos mandan los datos; con tramos cortos se
+     * mide bien la resistencia total a esas velocidades y el reparto aire/rodadura sale de lo típico.
+     * Si hay tramos en los dos sentidos, se ajusta además la diferencia entre sentidos (pendiente y viento).
+     */
     fun roadLoad(runs: List<CoastRun>, veh: VehicleConfig, rho: Double, warnings: MutableList<String>): RoadLoad {
         val mEff = veh.totalMassKg + veh.wheelInertiaMassKg
+        val a0 = veh.crrUsed * veh.totalMassKg * Units.G / mEff
+        val c0 = 0.5 * rho * veh.cdAUsed / mEff
+        val sa = 0.35 * a0
+        val sc = 0.30 * c0
         val default = RoadLoad(
             measured = false, paired = false,
-            f0 = veh.crrUsed * veh.totalMassKg * Units.G,
-            f2 = 0.5 * rho * veh.cdAUsed,
+            f0 = a0 * mEff, f2 = c0 * mEff,
             cdA = veh.cdAUsed, crr = veh.crrUsed,
             note = "valores típicos (Cx·S ${"%.2f".format(veh.cdAUsed)} m², rodadura ${"%.4f".format(veh.crrUsed)})",
+            mEff = mEff, varA = sa * sa, varC = sc * sc, covAC = 0.0,
         )
-        val good = runs.filter { it.neutralOk && it.c > 0 && it.a > 0 }
+        val good = runs.filter { it.neutralOk && it.vs.isNotEmpty() && it.decs.average() > 0 }
         if (runs.isNotEmpty() && good.isEmpty()) {
             warnings += "Las deceleraciones grabadas no parecen en punto muerto o dan valores imposibles: se usan valores típicos de resistencia."
         }
         if (good.isEmpty()) return default
 
-        // Media equilibrada por sentidos
         val ref = good.firstOrNull { it.bearing != null }?.bearing
-        val (dirA, dirB) = if (ref == null) good to emptyList() else good.partition { it.bearing == null || Stats.angleDiff(it.bearing, ref) < 90 }
-        val paired = dirA.isNotEmpty() && dirB.isNotEmpty()
-        fun avg(l: List<CoastRun>, f: (CoastRun) -> Double) = Stats.mean(l.map(f))
-        val a = if (paired) (avg(dirA) { it.a } + avg(dirB) { it.a }) / 2 else avg(good) { it.a }
-        val c = if (paired) (avg(dirA) { it.c } + avg(dirB) { it.c }) / 2 else avg(good) { it.c }
-        val f0 = a * mEff
-        val f2 = c * mEff
-        val cdA = 2 * f2 / rho
-        val crr = f0 / (veh.totalMassKg * Units.G)
-        if (cdA !in 0.35..1.4 || crr !in 0.004..0.03) {
+        fun dir(r: CoastRun): Double = when {
+            ref == null || r.bearing == null -> 0.0
+            Stats.angleDiff(r.bearing, ref) < 90 -> 1.0
+            else -> -1.0
+        }
+        val paired = good.any { dir(it) > 0 } && good.any { dir(it) < 0 }
+        val m = if (paired) 3 else 2
+        val nm = Array(m) { DoubleArray(m) }
+        val rhs = DoubleArray(m)
+        for (r in good) {
+            val d = dir(r)
+            for (k in r.vs.indices) {
+                val phi = doubleArrayOf(1.0, r.vs[k] * r.vs[k], d)
+                for (x in 0 until m) {
+                    rhs[x] += r.weight * phi[x] * r.decs[k]
+                    for (y in 0 until m) nm[x][y] += r.weight * phi[x] * phi[y]
+                }
+            }
+        }
+        nm[0][0] += 1 / (sa * sa); rhs[0] += a0 / (sa * sa)
+        nm[1][1] += 1 / (sc * sc); rhs[1] += c0 / (sc * sc)
+        if (paired) nm[2][2] += 1 / (0.1 * 0.1) // diferencia entre sentidos: hasta ~1 % de pendiente
+        val sol = Linear.solve(nm, rhs) ?: return default
+        val cov = Linear.inverse(nm) ?: return default
+        val a = sol[0]
+        val c = sol[1]
+        val cdA = 2 * c * mEff / rho
+        val crr = a * mEff / (veh.totalMassKg * Units.G)
+        if (cdA !in 0.3..1.5 || crr !in 0.004..0.03) {
             warnings += "La deceleración da valores raros (Cx·S ${"%.2f".format(cdA)} m², rodadura ${"%.4f".format(crr)}): " +
                 "probablemente pendiente, viento o freno. Se usan valores típicos."
             return default
         }
-        if (!paired) warnings += "La deceleración se hizo en un solo sentido: la pendiente puede afectar a la resistencia medida."
+        // En un solo sentido, una pendiente del 0,5 % no se puede separar de la rodadura.
+        var varA = cov[0][0]
+        if (!paired) {
+            val slope = 0.005 * Units.G
+            varA += slope * slope
+            warnings += "La deceleración se hizo en un solo sentido: la pendiente puede afectar a la resistencia medida."
+        }
+        val vMin = good.minOf { it.vToKmh }
+        val vMax = good.maxOf { it.vFromKmh }
+        val shortRange = vMax - vMin < 30
         return RoadLoad(
-            measured = true, paired = paired, f0 = f0, f2 = f2, cdA = cdA, crr = crr,
-            note = "medida en ${good.size} deceleración(es)" + if (paired) " en ambos sentidos" else "",
+            measured = true, paired = paired, f0 = a * mEff, f2 = c * mEff, cdA = cdA, crr = crr,
+            note = "medida en ${good.size} deceleración(es) de ${vMax.roundToInt()} a ${vMin.roundToInt()} km/h" +
+                (if (paired) " en ambos sentidos" else "") +
+                (if (shortRange) " (tramo corto: el reparto aire/rodadura se apoya en valores típicos)" else ""),
+            mEff = mEff, varA = varA, varC = cov[1][1], covAC = cov[0][1],
         )
     }
 
@@ -582,7 +650,7 @@ object Analysis {
             warnings = warnings,
         )
         if (r.kind == RunKind.DIAG_PULL) res.excluded = "tirón de diagnóstico (muestreo repartido entre muchos sensores)"
-        if (grid.last() - grid.first() < 1000) res.excluded = "tramo de rpm demasiado corto (${(grid.last() - grid.first()).roundToInt()} rpm)"
+        if (grid.last() - grid.first() < 800) res.excluded = "tramo de rpm demasiado corto (${(grid.last() - grid.first()).roundToInt()} rpm)"
         return res
     }
 
@@ -719,11 +787,9 @@ object Analysis {
         items += "Relación velocidad/rpm" to 2 * kUnc * 100 * (sInertia + sRoad)
         items += "Pérdidas de la transmisión" to (if (veh.drivetrainEff != null) 2.0 else 3.0) * (1 - sJe)
         items += "Inercia del motor" to (if (jeSource.startsWith("medida")) 0.25 else 0.4) * sJe * 100
-        items += "Resistencia aerodinámica y rodadura" to (when {
-            road.measured && road.paired -> 0.12
-            road.measured -> 0.2
-            else -> 0.35
-        }) * sRoad * 100
+        val vPeak = Stats.mean(pulls.map { it.kMsPerRpm * peakRpm })
+        // Mínimo del 6 %: viento racheado, temperatura de neumáticos… que el ajuste no ve.
+        items += "Resistencia aerodinámica y rodadura" to maxOf(0.06, road.relUnc(vPeak)) * sRoad * 100
         val slopeShare = if (accelAtPeak > 0) 0.005 * Units.G / accelAtPeak * sInertia else 0.02
         items += "Pendiente de la carretera" to if (balanced) slopeShare * 100 * 0.2 else slopeShare * 100
         val rate = Stats.mean(pulls.map { it.rateHz })

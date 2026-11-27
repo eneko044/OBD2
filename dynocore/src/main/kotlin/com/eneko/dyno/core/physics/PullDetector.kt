@@ -26,8 +26,8 @@ object PullDetector {
 
     /** rpm/s mínimas para considerar que el motor está acelerando. */
     private const val RISE = 50.0
-    private const val MIN_SPAN = 1200.0
-    private const val MIN_DURATION = 1.5
+    private const val MIN_SPAN = 1000.0
+    private const val MIN_DURATION = 1.2
 
     fun segments(r: Recording, onlyBest: Boolean = true): List<PullSegment> {
         val rpm = r.channels[ObdPid.RPM.key] ?: return emptyList()

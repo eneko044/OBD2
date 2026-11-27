@@ -54,6 +54,11 @@ class Storage(ctx: Context) {
         get() = prefs.getInt("maxKmh", 100)
         set(v) = prefs.edit().putInt("maxKmh", v).apply()
 
+    /** Metros de recta llana de los que dispone el usuario. */
+    var roadLengthM: Int
+        get() = prefs.getInt("roadLength", 400)
+        set(v) = prefs.edit().putInt("roadLength", v).apply()
+
     var voice: Boolean
         get() = prefs.getBoolean("voice", true)
         set(v) = prefs.edit().putBoolean("voice", v).apply()

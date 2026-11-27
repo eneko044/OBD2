@@ -55,7 +55,7 @@ object TextReport {
         if (r.coastRuns.isNotEmpty()) {
             appendLine("DECELERACIONES EN PUNTO MUERTO")
             for (c in r.coastRuns) {
-                appendLine("  ${f0(c.vFromKmh)}→${f0(c.vToKmh)} km/h, rumbo ${c.bearing?.let { f0(it) + "°" } ?: "?"}: a=${"%.4f".format(c.a)} m/s², c=${"%.6f".format(c.c)} 1/m (${c.speedSource}${if (!c.neutralOk) ", NO parece punto muerto" else ""})")
+                appendLine("  ${f0(c.vFromKmh)}→${f0(c.vToKmh)} km/h, rumbo ${c.bearing?.let { f0(it) + "°" } ?: "?"}: ${if (c.short) "deceleración media ${"%.3f".format(c.a)} m/s² (tramo corto)" else "a=${"%.4f".format(c.a)} m/s², c=${"%.6f".format(c.c)} 1/m"} (${c.speedSource}${if (!c.neutralOk) ", NO parece punto muerto" else ""})")
             }
             appendLine()
         }

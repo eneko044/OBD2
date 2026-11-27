@@ -95,6 +95,18 @@ object Linear {
         return x
     }
 
+    /** Inversa de una matriz pequeña (null si es singular). */
+    fun inverse(a: Array<DoubleArray>): Array<DoubleArray>? {
+        val n = a.size
+        val out = Array(n) { DoubleArray(n) }
+        for (col in 0 until n) {
+            val e = DoubleArray(n).also { it[col] = 1.0 }
+            val x = solve(a, e) ?: return null
+            for (row in 0 until n) out[row][col] = x[row]
+        }
+        return out
+    }
+
     /** Mínimos cuadrados: columnas [cols] (cada una de tamaño n) frente a y. */
     fun leastSquares(cols: List<DoubleArray>, y: DoubleArray, w: DoubleArray? = null): DoubleArray? {
         val m = cols.size

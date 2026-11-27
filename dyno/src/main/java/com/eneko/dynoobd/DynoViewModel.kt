@@ -28,6 +28,7 @@ import com.eneko.dyno.core.physics.CoastRun
 import com.eneko.dyno.core.physics.DynoResult
 import com.eneko.dyno.core.physics.GearCal
 import com.eneko.dyno.core.physics.PullDetector
+import com.eneko.dyno.core.physics.RoadPlanner
 import com.eneko.dyno.core.physics.Units
 import com.eneko.dyno.core.recorder.LiveValues
 import com.eneko.dyno.core.recorder.SampleMode
@@ -107,6 +108,8 @@ data class SessionUi(
     val rpmEnd: Int = 5500,
     val coastFrom: Int = 100,
     val coastTo: Int = 30,
+    /** Metros de recta llana disponibles (para adaptar las pruebas). */
+    val roadLength: Int = 400,
     val cals: List<GearCal> = emptyList(),
     val coasts: List<CoastRun> = emptyList(),
     val pulls: List<PullQuick> = emptyList(),
@@ -478,6 +481,7 @@ class DynoViewModel(app: Application) : AndroidViewModel(app) {
             rpmEnd = ((redline - 300) / 100) * 100,
             coastFrom = storage.maxKmh,
             coastTo = 30,
+            roadLength = storage.roadLengthM,
             extraKg = veh.extraKg,
             autoRearm = true,
         )
@@ -496,6 +500,7 @@ class DynoViewModel(app: Application) : AndroidViewModel(app) {
         if (current != null) stopRecording(keep = true, reason = null)
         _ui.update { it.copy(step = step, status = "", hot = false) }
         if (step == Step.AMBIENT) fillAmbient()
+        if (step == Step.COAST) applyCoastPlan()
     }
 
     fun setChecklist(key: String, value: Boolean) = _ui.update { it.copy(checklist = it.checklist + (key to value)) }
@@ -504,6 +509,35 @@ class DynoViewModel(app: Application) : AndroidViewModel(app) {
     fun setCoast(from: Int, to: Int) {
         storage.maxKmh = from
         _ui.update { it.copy(coastFrom = from, coastTo = to) }
+        applyCoastPlan()
+    }
+
+    fun setCoastTo(to: Int) = _ui.update { it.copy(coastTo = to) }
+
+    fun setRoadLength(m: Int) {
+        storage.roadLengthM = m
+        _ui.update { it.copy(roadLength = m) }
+        applyCoastPlan()
+    }
+
+    private fun planVehicle(): VehicleConfig = session?.vehicle ?: selectedProfile ?: VehicleConfig()
+
+    /** Deceleración que cabe en la recta del usuario. */
+    fun coastPlan(): RoadPlanner.CoastPlan {
+        val u = _ui.value
+        return RoadPlanner.planCoast(planVehicle(), u.coastFrom.toDouble(), u.roadLength.toDouble())
+    }
+
+    private fun applyCoastPlan() {
+        val p = coastPlan()
+        _ui.update { it.copy(coastTo = p.toKmh.roundToInt()) }
+    }
+
+    /** Tirón que cabe en la recta y no pasa de la velocidad máxima (null sin calibrar la marcha). */
+    fun pullPlan(): RoadPlanner.PullPlan? {
+        val u = _ui.value
+        val cal = u.cals.firstOrNull { it.gear == u.gear } ?: return null
+        return RoadPlanner.planPull(planVehicle(), cal.kMsPerRpm, u.rpmStart.toDouble(), u.rpmEnd.toDouble(), u.coastFrom.toDouble(), u.roadLength.toDouble())
     }
 
     fun setAutoRearm(on: Boolean) = _ui.update { it.copy(autoRearm = on) }
@@ -656,8 +690,15 @@ class DynoViewModel(app: Application) : AndroidViewModel(app) {
                         status = "Calibrada la ${cal.gear ?: gear}ª: %.2f km/h cada 1000 rpm (%s)".format(cal.kmhPer1000, cal.source),
                     )
                 }
-                val top = cal.kmhPer1000 * _ui.value.rpmEnd / 1000
-                voice.say("Calibración hecha. A ${_ui.value.rpmEnd} vueltas irás a ${top.roundToInt()} kilómetros por hora.")
+                // El final del tirón se adapta a la velocidad máxima y a la recta disponible.
+                val plan = pullPlan()
+                if (plan != null && plan.rpmTo < _ui.value.rpmEnd) {
+                    _ui.update { it.copy(rpmEnd = plan.rpmTo.roundToInt()) }
+                    voice.say("Calibración hecha. Por ${plan.limitedBy}, el tirón terminará a ${plan.rpmTo.roundToInt()} vueltas, a ${plan.kmhTo.roundToInt()} por hora.")
+                } else {
+                    val top = cal.kmhPer1000 * _ui.value.rpmEnd / 1000
+                    voice.say("Calibración hecha. A ${_ui.value.rpmEnd} vueltas irás a ${top.roundToInt()} kilómetros por hora.")
+                }
                 return
             }
             _ui.update {

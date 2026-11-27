@@ -15,3 +15,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "ToledoOBD"
 include(":app")
+include(":dynocore")
+include(":dyno")

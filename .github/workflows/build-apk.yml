@@ -15,8 +15,12 @@ jobs:
           java-version: 17
       - uses: android-actions/setup-android@v3
       - name: Tests y APK
-        run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
+        run: ./gradlew --no-daemon testDebugUnitTest :dynocore:test assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: ToledoOBD-apk
           path: app/build/outputs/apk/release/app-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DynoOBD-apk
+          path: dyno/build/outputs/apk/release/dyno-release.apk

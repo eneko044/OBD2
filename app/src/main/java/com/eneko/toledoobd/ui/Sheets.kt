@@ -1,6 +1,5 @@
 package com.eneko.toledoobd.ui
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -156,14 +155,11 @@ fun SettingsSheet(
     overlayGranted: Boolean,
     onRequestOverlay: () -> Unit,
     onOverlayScale: (Float) -> Unit,
-    musicGranted: Boolean,
-    onRequestMusic: () -> Unit,
     onAaMessage: (Boolean) -> Unit,
     events: List<String>,
     onMarkFailure: () -> Unit,
     onShareEvents: () -> Unit,
     onClearEvents: () -> Unit,
-    onAppInfo: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var showLog by remember { mutableStateOf(false) }
@@ -284,34 +280,6 @@ fun SettingsSheet(
                 "de música junto a Google Maps. Deja esta app abierta en el móvil con el OBD conectado.",
             style = dim,
         )
-        Spacer(Modifier.height(6.dp))
-        if (musicGranted) {
-            Text(
-                "Música y consumo juntos: activado. La tarjeta muestra la canción de Spotify (o la que suene) " +
-                    "con el consumo arriba, y sus botones controlan la música.",
-                style = dim.copy(color = Dash.Green),
-            )
-        } else {
-            Text(
-                "Para ver Spotify y el consumo a la vez en la misma tarjeta, da a esta app \"acceso a notificaciones\" " +
-                    "(solo lo usa para saber qué canción suena).",
-                style = dim,
-            )
-            TextButton(onClick = onRequestMusic) {
-                Text("PERMITIR MÚSICA + CONSUMO", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Text(
-                    "Si el interruptor sale gris como \"ajuste restringido\": entra en Info de la app, menú ⋮ de arriba " +
-                        "a la derecha → \"Permitir ajustes restringidos\", y vuelve a probar.",
-                    style = dim.copy(color = Dash.Amber),
-                )
-                TextButton(onClick = onAppInfo) {
-                    Text("INFO DE LA APP", color = Dash.TextDim, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
         Spacer(Modifier.height(8.dp))
         Row(
             Modifier.fillMaxWidth().clickable { onAaMessage(!settings.aaMessage) },

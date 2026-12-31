@@ -35,6 +35,30 @@ object ObdParser {
     }
 
     /**
+     * Respuesta CAN a una petición de varios PID: "41 0C 1A F8 0D 32 04 5A", en una trama o en
+     * varias numeradas ("0:410C…", "1:…"). Se recorre con la longitud conocida de cada PID.
+     */
+    fun parseMany(raw: String, asked: Set<Int>): Map<Int, IntArray> {
+        val sb = StringBuilder()
+        for (l in lines(raw)) {
+            if (l.length > 2 && l[1] == ':') sb.append(l, 2, l.length)
+            else if (sb.isEmpty() && l.startsWith("41")) sb.append(l)
+        }
+        val out = mutableMapOf<Int, IntArray>()
+        if (!sb.startsWith("41")) return out
+        val b = sb.substring(2).chunked(2).takeWhile { it.length == 2 && isHex(it[0]) && isHex(it[1]) }.map { it.toInt(16) }
+        var i = 0
+        while (i < b.size) {
+            val pid = b[i]
+            val n = PidCatalog[pid]?.bytes ?: break
+            if (pid !in asked || pid in out || i + 1 + n > b.size) break
+            out[pid] = b.subList(i + 1, i + 1 + n).toIntArray()
+            i += 1 + n
+        }
+        return out
+    }
+
+    /**
      * PIDs soportados sumando las respuestas de todas las centralitas. En CAN (p. ej. BMW)
      * contestan a la vez motor y caja, y la primera línea puede no ser la del motor.
      */

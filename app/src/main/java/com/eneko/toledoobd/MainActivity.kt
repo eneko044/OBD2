@@ -40,7 +40,11 @@ import com.eneko.toledoobd.ui.DashboardScreen
 import com.eneko.toledoobd.ui.PipView
 import com.eneko.toledoobd.ui.DevicePickerSheet
 import com.eneko.toledoobd.ui.DiagnosticSheet
+import com.eneko.toledoobd.sensors.PhoneSensors
 import com.eneko.toledoobd.ui.DtcSheet
+import com.eneko.toledoobd.ui.PrecisionSheet
+import com.eneko.toledoobd.ui.RefuelSheet
+import com.eneko.toledoobd.ui.SensorsSheet
 import com.eneko.toledoobd.ui.SettingsSheet
 import com.eneko.toledoobd.ui.theme.ToledoTheme
 
@@ -69,6 +73,10 @@ class MainActivity : ComponentActivity() {
                 var showSettings by remember { mutableStateOf(false) }
                 var showDtc by remember { mutableStateOf(false) }
                 var showDiag by remember { mutableStateOf(false) }
+                var showRefuel by remember { mutableStateOf(false) }
+                var showPrecision by remember { mutableStateOf(false) }
+                var showSensors by remember { mutableStateOf(false) }
+                val sensors by vm.sensors.collectAsStateWithLifecycle()
                 val diag by vm.diag.collectAsStateWithLifecycle()
                 var devices by remember { mutableStateOf(emptyList<BtDevice>()) }
 
@@ -90,6 +98,14 @@ class MainActivity : ComponentActivity() {
                 }
                 val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                     if (!granted) Toast.makeText(this, "Sin permiso de notificaciones no sale en Android Auto", Toast.LENGTH_LONG).show()
+                }
+                val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+                    if (r[Manifest.permission.ACCESS_FINE_LOCATION] == true) vm.setGps(true)
+                    else Toast.makeText(this, "Hace falta la ubicación precisa para medir la velocidad real", Toast.LENGTH_LONG).show()
+                }
+                val onGps = { on: Boolean ->
+                    if (!on || PhoneSensors.granted(this)) vm.setGps(on)
+                    else askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
                 }
                 val onAaMessage = { on: Boolean ->
                     vm.setAaMessage(on)
@@ -125,6 +141,10 @@ class MainActivity : ComponentActivity() {
                         showSettings = false
                         showDtc = false
                         showDiag = false
+                        showRefuel = false
+                        showPrecision = false
+                        showSensors = false
+                        vm.setSensorsOpen(false)
                     }
                 }
 
@@ -143,6 +163,9 @@ class MainActivity : ComponentActivity() {
                     onDtc = { showDtc = true },
                     onDiag = { showDiag = true },
                     onResetTrip = vm::resetTrip,
+                    onRefuel = { showRefuel = true },
+                    onPrecision = { showPrecision = true },
+                    onSensors = { showSensors = true; vm.setSensorsOpen(true) },
                 )
 
                 if (showPicker) {
@@ -157,19 +180,12 @@ class MainActivity : ComponentActivity() {
                 if (showSettings) {
                     SettingsSheet(
                         settings = settings,
-                        tripFuel = state.trip.fuelL,
                         log = log,
                         onVehicle = vm::setVehicle,
                         onEngine = vm::setEngine,
                         onGearbox = vm::setGearbox,
-                        onCalibration = vm::setCalibration,
                         onFuelPrice = vm::setFuelPrice,
-                        onRefuel = vm::calibrateWithRefuel,
-                        tripKm = state.trip.distanceKm,
-                        onRealKm = vm::calibrateDistance,
-                        onSpeedFactor = vm::setSpeedFactor,
-                        onResetSpeedFactor = { vm.setSpeedFactor(1f) },
-                        onRelearn = vm::relearnLoadOffset,
+                        onPrecision = { showSettings = false; showPrecision = true },
                         onShareCsv = { shareCsv() },
                         hasPip = hasPip,
                         onFloatMode = vm::setFloatMode,
@@ -211,6 +227,26 @@ class MainActivity : ComponentActivity() {
                         onStop = vm::stopDiagnostics,
                         onDismiss = { showDiag = false },
                     )
+                }
+                if (showRefuel) {
+                    RefuelSheet(state.tank, state.precision.refuels, vm::refuel, onDismiss = { showRefuel = false })
+                }
+                if (showPrecision) {
+                    PrecisionSheet(
+                        s = state,
+                        settings = settings,
+                        onGps = onGps,
+                        onRealKm = vm::calibrateDistance,
+                        onSpeedFactor = vm::setSpeedFactor,
+                        onClearSpeed = vm::clearSpeedCalibration,
+                        onClearFuel = vm::clearFuelCalibration,
+                        onRelearn = vm::relearnLoadOffset,
+                        onRefuel = { showPrecision = false; showRefuel = true },
+                        onDismiss = { showPrecision = false },
+                    )
+                }
+                if (showSensors) {
+                    SensorsSheet(sensors, onDismiss = { showSensors = false; vm.setSensorsOpen(false) })
                 }
                 if (showDtc) {
                     DtcSheet(

@@ -14,16 +14,22 @@ import com.eneko.toledoobd.data.DiagState
 import com.eneko.toledoobd.data.Diagnostics
 import com.eneko.toledoobd.data.EnginePreset
 import com.eneko.toledoobd.data.FloatMode
-import com.eneko.toledoobd.data.FuelModel
 import com.eneko.toledoobd.data.FuelSource
-import com.eneko.toledoobd.data.GearEstimator
 import com.eneko.toledoobd.data.Gearbox
 import com.eneko.toledoobd.data.LiveData
-import com.eneko.toledoobd.data.LoadOffsetLearner
 import com.eneko.toledoobd.data.Settings
 import com.eneko.toledoobd.data.TripStats
 import com.eneko.toledoobd.data.Vehicle
+import com.eneko.toledoobd.engine.EngineSnapshot
+import com.eneko.toledoobd.engine.FillResult
+import com.eneko.toledoobd.engine.FuelEngine
+import com.eneko.toledoobd.engine.Precision
+import com.eneko.toledoobd.engine.TankInfo
+import com.eneko.toledoobd.engine.TelemetryEngine
 import com.eneko.toledoobd.obd.EcuSilentException
+import com.eneko.toledoobd.obd.PidCatalog
+import com.eneko.toledoobd.obd.PidScheduler
+import com.eneko.toledoobd.sensors.PhoneSensors
 import com.eneko.toledoobd.obd.ElmIo
 import com.eneko.toledoobd.obd.ObdSession
 import com.eneko.toledoobd.obd.Pid
@@ -75,8 +81,12 @@ data class DashState(
     val ecuResponding: Boolean = true,
     /** Lecturas completas (rpm + velocidad + consumo) por segundo. */
     val updateHz: Float = 0f,
-    /** Cada cuántos ciclos llega una lectura nueva de velocidad. */
-    val speedEveryCycles: Int = 2,
+    val powerCv: Float? = null,
+    val torqueNm: Float? = null,
+    /** Retención: el motor no gasta nada. */
+    val cut: Boolean = false,
+    val tank: TankInfo = TankInfo(),
+    val precision: Precision = Precision(),
     val introKey: Int = 0,
 )
 
@@ -87,6 +97,9 @@ sealed interface DtcState {
     data class Failed(val message: String) : DtcState
 }
 
+/** Un sensor de la centralita con su último valor. */
+data class SensorValue(val pid: Int, val name: String, val text: String, val ageS: Int)
+
 data class BtDevice(val name: String, val address: String)
 
 class DashboardViewModel(app: Application) : AndroidViewModel(app) {
@@ -96,7 +109,12 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<Settings> = _settings.asStateFlow()
 
-    private val _state = MutableStateFlow(DashState(trip = loadTrip()))
+    /** Motor de cálculo del coche elegido, y el del modo demo (no mezcla sus datos con los reales). */
+    @Volatile private var engine = loadEngine(_settings.value)
+    @Volatile private var demoEngine: TelemetryEngine? = null
+    private val active get() = demoEngine ?: engine
+
+    private val _state = MutableStateFlow(DashState().with(engine.snapshot(now())))
     val state: StateFlow<DashState> = _state.asStateFlow()
 
     private val _log = MutableStateFlow<List<String>>(emptyList())
@@ -110,18 +128,13 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     private var session: ObdSession? = null
     private val ioLock = Mutex()
 
-    private var lastSampleAt = 0L
     private var lastHistoryAt = 0L
     private var lastSaveAt = 0L
-    private var smoothLph = 0f
-    private var prevSpeed = 0f
-    private var prevLph = 0f
-    private var lastGoodAt = 0L
+    private var lastPublishAt = 0L
+    private var lastDiagAt = 0.0
     private var autoConnectTried = false
-    private val offsetLearner = LoadOffsetLearner(_settings.value.loadOffset)
     private val csv = ArrayDeque<String>()
-    private var lastCsvAt = 0L
-    private var supportedInfo = "sin conexión OBD"
+    @Volatile private var supportedInfo = "sin conexión OBD"
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
@@ -130,6 +143,18 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         EventLog.init(app)
         it.start()
     }
+    private val phone = PhoneSensors(
+        app,
+        onSpeed = { v, sd, t -> if (demoEngine == null) engine.onGps(v, sd, t) },
+        onAltitude = { m, t -> if (demoEngine == null) engine.onGpsAltitude(m, t) },
+        onPressure = { p, t -> if (demoEngine == null) engine.onPhonePressure(p, t) },
+    )
+
+    private val sensorValues = java.util.concurrent.ConcurrentHashMap<Int, Pair<Double, Double>>()
+    private val _sensors = MutableStateFlow<List<SensorValue>>(emptyList())
+    val sensors: StateFlow<List<SensorValue>> = _sensors.asStateFlow()
+    @Volatile private var sensorsOpen = false
+
     private var lastConnKey: String? = null
     private var lastBeatAt = 0L
 
@@ -235,7 +260,10 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     session = obd
                     attempt = 0
-                    val source = FuelModel.source(obd.supported)
+                    val lambda = Pid.LAMBDA_ALL.firstOrNull { it in obd.supported }
+                    val source = FuelEngine.source(obd.supported, lambda != null)
+                    engine.source = source
+                    withContext(Dispatchers.Main) { phone.start(_settings.value.gps) }
                     supportedInfo = "Protocolo ${obd.protocol} · PIDs soportados: " +
                         obd.supported.sorted().joinToString(" ") { "%02X".format(it) }
                     log("Protocolo: ${obd.protocol} · consumo: ${source.label}")
@@ -246,7 +274,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                             introKey = it.introKey + 1,
                         )
                     }
-                    pollLoop(obd, source)
+                    pollLoop(obd, source, lambda)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -265,7 +293,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                         socket = null
                         session = null
                     }
-                    withContext(NonCancellable) { saveTrip() }
+                    withContext(NonCancellable) { saveEngine() }
                 }
                 delay(2000)
             }
@@ -319,126 +347,93 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         throw IOException("No se pudo abrir el enlace Bluetooth (${last?.message ?: "?"})")
     }
 
-    private suspend fun pollLoop(obd: ObdSession, source: FuelSource) {
+    private suspend fun pollLoop(obd: ObdSession, source: FuelSource, lambda: Int?) {
         val sup = obd.supported
-        // rpm en cada ciclo; velocidad y dato de consumo alternados (cambian más despacio
-        // que la aguja del cuentarrevoluciones y así cada ciclo son solo 2 peticiones).
         val fuelPid = when (source) {
-            FuelSource.FUEL_RATE -> Pid.FUEL_RATE
+            FuelSource.FUEL_RATE -> listOf(Pid.FUEL_RATE, Pid.FUEL_RATE_GS, Pid.CYL_FUEL).first { it in sup }
+            FuelSource.LAMBDA, FuelSource.MAF -> Pid.MAF
             FuelSource.LOAD -> Pid.LOAD
-            FuelSource.MAF -> Pid.MAF
             FuelSource.NONE -> null
         }
-        // Con consumo por carga, la presión del colector (aire disponible) entra en la rotación rápida.
-        val mapFast = source == FuelSource.LOAD && Pid.MAP in sup
-        val alternate = listOfNotNull(Pid.SPEED, fuelPid, if (mapFast) Pid.MAP else null)
-        _state.update { it.copy(speedEveryCycles = alternate.size) }
-        val diagAlternate = listOfNotNull(Pid.SPEED, fuelPid, Pid.IAT.takeIf { it in sup })
-        // El caudalímetro no entra en el cálculo, pero se registra (sirve para ver si la EGR actúa).
-        val slow = listOf(Pid.MAP, Pid.COOLANT, Pid.MAP, Pid.IAT, Pid.MAF, Pid.MAP, VOLTAGE, Pid.BARO)
-            .filter { it == VOLTAGE || it in sup }
-            .filter { !(mapFast && it == Pid.MAP) }
-        val failures = mutableMapOf<Int, Int>()
-        var live = LiveData()
-        var slowIdx = 0
+        val sched = PidScheduler(sup, fuelPid, lambda.takeIf { source == FuelSource.LAMBDA })
+        log("Sensores que se leen: " + sched.pids.filter { it > 0 }.joinToString { PidCatalog[it]?.name ?: "%02X".format(it) })
+        sensorValues.clear()
         var rpmMisses = 0
-        var cycle = 0
+        var lastGood = now()
+        var lastRpm = 0.0
         var hz = 0f
-        // Tras una reconexión rápida se sigue contando desde la última lectura; si hace mucho, de cero.
-        if (SystemClock.elapsedRealtime() - lastSampleAt > GAP_HOLD_MS) {
-            lastSampleAt = SystemClock.elapsedRealtime()
-            prevSpeed = 0f
-            prevLph = 0f
-        }
-        lastGoodAt = SystemClock.elapsedRealtime()
 
         while (currentCoroutineContext().isActive) {
-            val cycleStart = SystemClock.elapsedRealtime()
-            cycle++
-            ioLock.withLock {
-                // En modo diagnóstico se leen caudalímetro y presión del colector en cada ciclo,
-                // para comparar el aire de ambos en el mismo instante.
-                val fast = if (_diag.value.active && Pid.MAF in sup) {
-                    listOfNotNull(Pid.RPM, Pid.MAF, Pid.MAP.takeIf { it in sup }, diagAlternate[cycle % diagAlternate.size])
+            val snap = engine.snapshot(now())
+            sched.geared = snap.gear != null
+            sched.stopped = snap.live.speed < 1f
+            sched.showAll = sensorsOpen
+            sched.diagnostic = _diag.value.active
+            val pids = sched.next(now(), obd.batch)
+            val t0 = now()
+            val got: Map<Int, Double> = ioLock.withLock {
+                if (pids[0] == Pid.VOLTAGE) {
+                    obd.voltage()?.let { mapOf(Pid.VOLTAGE to it.toDouble()) }.orEmpty()
                 } else {
-                    listOf(Pid.RPM, alternate[cycle % alternate.size])
-                }
-                for (pid in fast) {
-                    val b = obd.query(pid)
-                    if (b == null) {
-                        if (pid == Pid.RPM) rpmMisses++
-                    } else {
-                        if (pid == Pid.RPM) {
-                            rpmMisses = 0
-                            lastGoodAt = SystemClock.elapsedRealtime()
-                        }
-                        live = apply(live, pid, b)
-                    }
-                }
-                // Los datos lentos (temperaturas, turbo, batería) solo cada 4 ciclos,
-                // para que rpm, velocidad y consumo se refresquen lo más rápido posible.
-                if (slow.isNotEmpty() && cycle % 4 == 0) {
-                    val pid = slow[slowIdx % slow.size]
-                    slowIdx++
-                    if ((failures[pid] ?: 0) < 6) {
-                        if (pid == VOLTAGE) {
-                            val v = obd.voltage()
-                            if (v == null) failures[pid] = (failures[pid] ?: 0) + 1 else live = live.copy(voltage = v)
-                        } else {
-                            val b = obd.query(pid)
-                            if (b == null) failures[pid] = (failures[pid] ?: 0) + 1
-                            else {
-                                failures[pid] = 0
-                                live = apply(live, pid, b)
-                            }
-                        }
-                    }
+                    obd.queryMany(pids).mapNotNull { (p, b) -> PidCatalog.decode(p, b)?.let { p to it } }.toMap()
                 }
             }
-            if (rpmMisses == 2 && obd.tunedTimeout) {
-                // Con el tiempo recortado la ECU ha dejado de contestar: volver al estándar.
-                ioLock.withLock { obd.relaxTimeout() }
+            val t1 = now()
+            // La centralita mide hacia la mitad del intervalo entre pregunta y respuesta.
+            val t = (t0 + t1) / 2
+            for (p in pids) sched.done(p, t1, p in got)
+            for ((p, x) in got) {
+                sensorValues[p] = x to t
+                // Con dos fuentes de tensión manda la del adaptador; con varias lambdas, la primera.
+                if (p == Pid.MODULE_VOLTAGE && sensorValues.containsKey(Pid.VOLTAGE)) continue
+                if (p in Pid.LAMBDA_ALL && p != lambda) continue
+                engine.onPid(p, x, t)
             }
+            if (Pid.RPM in pids) {
+                if (Pid.RPM in got) {
+                    rpmMisses = 0
+                    if (lastRpm > 0) {
+                        val f = (1 / (t - lastRpm).coerceAtLeast(0.02)).toFloat()
+                        hz = if (hz == 0f) f else hz + (f - hz) * 0.15f
+                    }
+                    lastRpm = t
+                } else rpmMisses++
+            }
+            if (got.isNotEmpty() && Pid.VOLTAGE !in got) lastGood = t1
+            // Con el tiempo de espera recortado la ECU ha dejado de contestar: volver al estándar.
+            if (rpmMisses == 2 && obd.tunedTimeout) ioLock.withLock { obd.relaxTimeout() }
             val responding = rpmMisses < 4
-            // Un corte corto en marcha (adaptador o ECU que no contesta unos segundos) no significa que
-            // el coche se haya parado: se mantienen los últimos valores para no perder kilómetros.
-            if (!responding && SystemClock.elapsedRealtime() - lastGoodAt > GAP_HOLD_MS) {
-                live = live.copy(rpm = 0f, speed = 0f)
+            // Un corte corto en marcha no es que el coche se pare: se mantienen los últimos valores
+            // y el motor de cálculo rellena el hueco cuando vuelven los datos.
+            if (!responding && t1 - lastGood > SILENT_S) engine.silent()
+            if (Pid.MAF in got || (Pid.MAF !in sup && Pid.RPM in got)) feedDiagnostics(t)
+            if (Pid.RPM in got || !responding || SystemClock.elapsedRealtime() - lastPublishAt > 250) {
+                _state.update { it.copy(ecuResponding = responding, updateHz = hz) }
+                publish()
             }
-            val ms = (SystemClock.elapsedRealtime() - cycleStart).coerceAtLeast(1)
-            hz = if (hz == 0f) 1000f / ms else hz + (1000f / ms - hz) * 0.2f
-            _state.update { it.copy(ecuResponding = responding, updateHz = hz) }
-            onSample(live)
             if (!responding) delay(800)
         }
     }
 
-    private fun apply(d: LiveData, pid: Int, b: IntArray): LiveData {
-        fun w() = if (b.size >= 2) b[0] * 256 + b[1] else b[0] * 256
-        return when (pid) {
-            Pid.LOAD -> d.copy(load = b[0] * 100f / 255f)
-            Pid.COOLANT -> d.copy(coolant = b[0] - 40f)
-            Pid.MAP -> d.copy(mapKpa = b[0].toFloat())
-            Pid.RPM -> d.copy(rpm = w() / 4f)
-            Pid.SPEED -> d.copy(speed = b[0].toFloat())
-            Pid.IAT -> d.copy(intakeTemp = b[0] - 40f)
-            Pid.MAF -> d.copy(maf = w() / 100f)
-            Pid.BARO -> d.copy(baroKpa = b[0].toFloat())
-            Pid.FUEL_RATE -> d.copy(fuelRateLph = w() / 20f)
-            else -> d
-        }
+    private fun feedDiagnostics(t: Double) {
+        val dt = (t - lastDiagAt).coerceIn(0.0, 5.0)
+        lastDiagAt = t
+        if (!_diag.value.active) return
+        val live = active.snapshot(t).live
+        _diag.update { Diagnostics.feed(it, live, dt.toFloat(), _settings.value.vehicle.cylVolumeL) }
     }
 
     // ---------------------------------------------------------------- Demo
 
     fun startDemo() {
         stop()
+        val st = _settings.value
+        val e = TelemetryEngine(st.engine, st.gearbox)
+        demoEngine = e
         job = viewModelScope.launch {
-            val st = _settings.value
             val sim = DemoSimulator(st.gearbox.kmhPer1000, st.vehicle.cylVolumeL, st.vehicle.idleRpm)
             _state.update {
                 it.copy(
-                    trip = TripStats(),
                     history = emptyList(),
                     conn = ConnState.Connected("Simulador", "Modo demostración"),
                     demo = true,
@@ -447,30 +442,40 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                     introKey = it.introKey + 1,
                 )
             }
-            lastSampleAt = SystemClock.elapsedRealtime()
-            prevSpeed = 0f
-            prevLph = 0f
+            sensorValues.clear()
             while (isActive) {
                 delay(200)
-                onSample(sim.step(0.2f))
+                val d = sim.step(0.2f)
+                val t = now()
+                for ((p, x) in listOf(
+                    Pid.SPEED to d.speed, Pid.RPM to d.rpm, Pid.MAP to d.mapKpa, Pid.IAT to d.intakeTemp, Pid.MAF to d.maf,
+                    Pid.COOLANT to d.coolant, Pid.VOLTAGE to d.voltage, Pid.LOAD to d.load,
+                )) if (x != null) {
+                    sensorValues[p] = x.toDouble() to t
+                    e.onPid(p, x.toDouble(), t)
+                }
+                feedDiagnostics(t)
+                publish()
             }
         }
     }
 
     fun disconnect() {
         stop()
-        _state.update { it.copy(conn = ConnState.Idle, live = LiveData(), instLph = 0f, instL100 = null, gear = null) }
+        _state.update { it.copy(conn = ConnState.Idle, live = LiveData(), instLph = 0f, instL100 = null, gear = null, powerCv = null, torqueNm = null, cut = false) }
     }
 
     private fun stop() {
         job?.cancel()
         job = null
         closeSocket()
-        if (_state.value.demo) {
-            // El trayecto del simulador no se mezcla con el real.
-            _state.update { it.copy(demo = false, trip = loadTrip(), history = emptyList()) }
+        phone.stop()
+        if (demoEngine != null) {
+            // Lo del simulador no se mezcla con lo real.
+            demoEngine = null
+            _state.update { it.copy(demo = false, history = emptyList()).with(engine.snapshot(now())) }
         } else {
-            saveTrip()
+            saveEngine()
         }
     }
 
@@ -484,81 +489,66 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- Cálculos
 
-    private fun onSample(raw: LiveData) {
-        // La velocidad OBD puede no coincidir con la real (en el Toledo da ~9 % menos): se corrige
-        // con el factor del coche, y con ella la distancia, el L/100 y la marcha.
-        val factor = _settings.value.speedFactor
-        val live = if (factor != 1f && !_state.value.demo) raw.copy(speed = raw.speed * factor) else raw
-        val now = SystemClock.elapsedRealtime()
-        // Hasta 45 s entre lecturas (cortes y reconexiones) se integra con la media de antes y después.
-        val dt = ((now - lastSampleAt) / 1000.0).coerceIn(0.0, GAP_HOLD_MS / 1000.0)
-        lastSampleAt = now
-        val st = _settings.value
-        if (_diag.value.active) _diag.update { Diagnostics.feed(it, live, dt.toFloat(), st.vehicle.cylVolumeL) }
+    private fun now() = SystemClock.elapsedRealtimeNanos() / 1e9
 
-        if (learnsLoadOffset() && offsetLearner.feed(live)) {
-            log("Carga de retención aprendida: %.1f %%".format(offsetLearner.offset))
-            saveSettings(_settings.value.copy(loadOffset = offsetLearner.offset))
-        }
-        val cur = _state.value
-        val lph = FuelModel.litersPerHour(live, cur.fuelSource, _settings.value)
-        smoothLph = when {
-            live.rpm < 300f -> 0f
-            smoothLph == 0f -> lph
-            else -> smoothLph + (lph - smoothLph) * 0.6f
-        }
-        val moving = live.speed >= 5f
-        val l100 = if (moving) (smoothLph / live.speed * 100f).coerceAtMost(99.9f) else null
+    private fun DashState.with(s: EngineSnapshot) = copy(
+        live = s.live, instLph = s.lph, instL100 = s.l100, gear = s.gear, trip = s.trip,
+        powerCv = s.powerCv, torqueNm = s.torqueNm, cut = s.cut, tank = s.tank, precision = s.precision,
+    )
 
-        // Trapecio: distancia y gasoil con la media entre la lectura anterior y la actual.
-        val trip = cur.trip.add((prevSpeed + live.speed) / 2f, live.rpm, (prevLph + lph) / 2f, live.boostBar, dt)
-        prevSpeed = live.speed
-        prevLph = lph
-
-        var history = cur.history
-        if (now - lastHistoryAt >= 1000) {
-            lastHistoryAt = now
-            history = (history + (l100 ?: Float.NaN)).takeLast(HISTORY_POINTS)
-        }
-
+    /** Pasa a la pantalla el estado del motor de cálculo y, una vez por segundo, lo registra. */
+    private fun publish() {
+        val ms = SystemClock.elapsedRealtime()
+        lastPublishAt = ms
+        val s = active.snapshot(now())
+        val tick = ms - lastHistoryAt >= 1000
+        if (tick) lastHistoryAt = ms
         _state.update {
-            it.copy(
-                live = live,
-                instLph = smoothLph,
-                instL100 = l100,
-                trip = trip,
-                history = history,
-                gear = GearEstimator.gear(live.rpm, live.speed, st.gearbox),
-            )
+            it.with(s).copy(history = if (tick) (it.history + (s.l100 ?: Float.NaN)).takeLast(HISTORY_POINTS) else it.history)
         }
-        if (now - lastSaveAt > 15_000) {
-            lastSaveAt = now
-            saveTrip()
+        if (ms - lastSaveAt > 15_000) {
+            lastSaveAt = ms
+            saveEngine()
         }
-        if (now - lastCsvAt >= 1000) {
-            lastCsvAt = now
-            val row = String.format(
-                    Locale.US, "%s,%.0f,%.0f,%s,%s,%s,%s,%.2f,%s,%s",
-                    timeFmt.format(Date()), live.rpm, live.speed,
-                    live.load?.let { "%.1f".format(Locale.US, it) } ?: "",
-                    live.boostBar?.let { "%.2f".format(Locale.US, it) } ?: "",
-                    live.maf?.let { "%.1f".format(Locale.US, it) } ?: "",
-                    live.coolant?.let { "%.0f".format(Locale.US, it) } ?: "",
-                    smoothLph, l100?.let { "%.1f".format(Locale.US, it) } ?: "",
-                    GearEstimator.gear(live.rpm, live.speed, st.gearbox)?.toString() ?: "",
-                ) + "," + listOf(
-                    live.intakeTemp?.let { "%.0f".format(Locale.US, it) },
-                    live.maf?.takeIf { live.rpm > 300f }?.let { "%.0f".format(Locale.US, it * 1000f / (live.rpm / 30f)) },
-                    FuelModel.airPerStrokeMg(live, st.vehicle.cylVolumeL)?.let { "%.0f".format(Locale.US, it) },
-                ).joinToString(",") { it ?: "" }
-            synchronized(csv) {
-                csv.addLast(row)
-                while (csv.size > CSV_MAX_ROWS) csv.removeFirst()
+        if (tick) {
+            if (sensorsOpen) publishSensors()
+            logRow(s)
+        }
+    }
+
+    private fun publishSensors() {
+        val t = now()
+        _sensors.value = sensorValues.entries.sortedBy { it.key }.mapNotNull { (pid, v) ->
+            val i = PidCatalog[pid]
+            when {
+                pid == Pid.VOLTAGE -> SensorValue(pid, "Batería (adaptador)", "%.1f V".format(v.first), (t - v.second).toInt())
+                i == null -> null
+                else -> SensorValue(pid, i.name, "%.${i.decimals}f %s".format(v.first, i.unit).trim(), (t - v.second).toInt())
             }
         }
     }
 
-    private fun learnsLoadOffset() = _state.value.fuelSource == FuelSource.LOAD && !_state.value.demo
+    fun setSensorsOpen(open: Boolean) {
+        sensorsOpen = open
+        if (open) publishSensors()
+    }
+
+    private fun logRow(s: EngineSnapshot) {
+        val l = s.live
+        fun n(v: Number?, d: Int) = v?.let { "%.${d}f".format(Locale.US, it.toDouble()) } ?: ""
+        val row = listOf(
+            timeFmt.format(Date()), n(l.rpm, 0), n(l.speed, 1), n(l.load, 1), n(l.boostBar, 2), n(l.maf, 1), n(l.coolant, 0),
+            n(s.lph, 2), n(s.l100, 1), s.gear?.toString() ?: "", n(l.intakeTemp, 0),
+            n(l.maf?.takeIf { l.rpm > 300f }?.let { it * 1000f / (l.rpm / 30f) }, 0),
+            n(com.eneko.toledoobd.data.FuelModel.airPerStrokeMg(l, _settings.value.vehicle.cylVolumeL), 0),
+            n(sensorValues[Pid.SPEED]?.first, 0), n(l.mapKpa, 0), n(l.baroKpa, 1), n(s.powerCv, 0), if (s.cut) "1" else "0",
+            n(s.trip.distanceKm, 3), n(s.trip.fuelL, 3),
+        ).joinToString(",")
+        synchronized(csv) {
+            csv.addLast(row)
+            while (csv.size > CSV_MAX_ROWS) csv.removeFirst()
+        }
+    }
 
     /** Escribe los datos registrados (hasta 2 h, 1 por segundo) en un CSV para compartir. */
     fun exportCsv(): File? {
@@ -567,17 +557,22 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         val f = File(getApplication<Application>().cacheDir, "toledo_obd_datos.csv")
         f.bufferedWriter().use { w ->
             val st = _settings.value
-            w.appendLine("# ${st.vehicle.title} · motor: ${st.engine.label} · caja: ${st.gearbox.label} · calibración: ${st.calibration} · carga retención: ${st.loadOffset ?: "sin aprender"}")
+            w.appendLine("# ${st.vehicle.title} · motor: ${st.engine.label} · caja: ${st.gearbox.label} · " + _state.value.precision.let { "velocidad ×%.4f (%s) · consumo por zonas %s · carga retención %s".format(Locale.US, it.speedFactor, it.speedRef.label, it.fuelFactors.joinToString("/") { f -> "%.3f".format(Locale.US, f) }, it.zeroLoad) })
             w.appendLine("# ${supportedInfo}")
-            w.appendLine("hora,rpm,kmh,carga_pct,turbo_bar,maf_gs,refrigerante_c,l_h,l_100km,marcha,admision_c,aire_maf_mg,aire_map_mg")
+            w.appendLine("hora,rpm,kmh,carga_pct,turbo_bar,maf_gs,refrigerante_c,l_h,l_100km,marcha,admision_c,aire_maf_mg,aire_map_mg,kmh_centralita,colector_kpa,atmosfera_kpa,potencia_cv,retencion,km,litros")
             rows.forEach { w.appendLine(it) }
         }
         return f
     }
 
-    fun relearnLoadOffset() {
-        offsetLearner.reset()
-        saveSettings(_settings.value.copy(loadOffset = null))
+    fun relearnLoadOffset() = onEngine { relearnZero() }
+
+    /** Aplica un cambio al motor de cálculo, lo guarda y refresca la pantalla. */
+    private fun <T> onEngine(block: TelemetryEngine.() -> T): T {
+        val r = active.block()
+        saveEngine()
+        _state.update { it.with(active.snapshot(now())) }
+        return r
     }
 
     // ---------------------------------------------------------------- Diagnóstico
@@ -595,8 +590,8 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetTrip() {
-        _state.update { it.copy(trip = TripStats(), history = emptyList()) }
-        saveTrip()
+        onEngine { resetTrip() }
+        _state.update { it.copy(history = emptyList()) }
     }
 
     // ---------------------------------------------------------------- Averías
@@ -642,10 +637,20 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setEngine(e: EnginePreset) {
         if (e.vehicle != _settings.value.vehicle) setVehicle(e.vehicle)
-        saveSettings(_settings.value.copy(engine = e))
+        if (e == _settings.value.engine) return
+        rebuildEngine(_settings.value.copy(engine = e))
+        // Los factores de consumo dependen del motor elegido: se empieza a calibrar de nuevo.
+        engine.clearFuelCalibration()
+        saveEngine()
+        if (demoEngine == null) publish()
     }
 
-    fun setGearbox(g: Gearbox) = saveSettings(_settings.value.copy(gearbox = g))
+    fun setGearbox(g: Gearbox) = rebuildEngine(_settings.value.copy(gearbox = g))
+
+    private fun rebuildEngine(s: Settings) {
+        engine = TelemetryEngine(s.engine, s.gearbox, engine.source).apply { load(engine.save()) }
+        saveSettings(s)
+    }
 
     /**
      * Cambia de coche. Cada coche guarda su propio trayecto, calibración, cero de carga, motor
@@ -653,39 +658,36 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun setVehicle(v: Vehicle) {
         if (v == _settings.value.vehicle) return
-        if (!_state.value.demo) saveTrip()
+        // Si hay una sesión abierta es del otro coche: se corta para no mezclar datos.
+        stop()
         prefs.edit().putString("vehicle", v.name).apply()
         val s = loadSettings()
         _settings.value = s
-        offsetLearner.restore(s.loadOffset)
-        _state.update { it.copy(trip = if (it.demo) TripStats() else loadTrip(), history = emptyList(), gear = null) }
+        engine = loadEngine(s)
+        _state.update { it.copy(conn = ConnState.Idle, history = emptyList()).with(engine.snapshot(now())) }
         log("Coche seleccionado: ${v.title}")
     }
 
-    fun setCalibration(c: Float) = saveSettings(_settings.value.copy(calibration = c.coerceIn(0.5f, 2.0f)))
     fun setFuelPrice(p: Float) = saveSettings(_settings.value.copy(fuelPrice = p.coerceIn(0.5f, 4f)))
 
-    /** Ajusta la calibración con los litros reales repostados tras vaciar el depósito del trayecto. */
     fun setFloatMode(m: FloatMode) = saveSettings(_settings.value.copy(floatMode = m))
     fun setAaMessage(on: Boolean) = saveSettings(_settings.value.copy(aaMessage = on))
     fun setOverlayScale(s: Float) = saveSettings(_settings.value.copy(overlayScale = s.coerceIn(0.6f, 1.6f)))
 
-    fun setSpeedFactor(f: Float) = saveSettings(_settings.value.copy(speedFactor = f.coerceIn(0.8f, 1.25f)))
+    fun setGps(on: Boolean) {
+        saveSettings(_settings.value.copy(gps = on))
+        if (_state.value.conn is ConnState.Connected && !_state.value.demo) phone.start(on)
+    }
+
+    fun setSpeedFactor(f: Float) = onEngine { setSpeedFactor(f.toDouble()) }
+    fun clearSpeedCalibration() = onEngine { clearSpeedCalibration() }
+    fun clearFuelCalibration() = onEngine { clearFuelCalibration() }
 
     /** Ajusta la velocidad/distancia con los km reales (cuentakilómetros o mapa) del trayecto actual. */
-    fun calibrateDistance(realKm: Float): Boolean {
-        val f = Settings.speedFactorFrom(_settings.value.speedFactor, _state.value.trip.distanceKm, realKm) ?: return false
-        setSpeedFactor(f)
-        log("Corrección de velocidad: ×%.3f".format(f))
-        return true
-    }
+    fun calibrateDistance(realKm: Float): Boolean = onEngine { calibrateDistance(realKm.toDouble()) }
 
-    fun calibrateWithRefuel(realLiters: Float): Boolean {
-        val estimated = _state.value.trip.fuelL
-        if (estimated < 1.0 || realLiters <= 0f) return false
-        setCalibration((_settings.value.calibration * realLiters / estimated).toFloat())
-        return true
-    }
+    fun refuel(litres: Float, odo: Float?, full: Boolean): FillResult =
+        onEngine { refuel(litres.toDouble(), odo?.toDouble(), full, System.currentTimeMillis()) }.also { log("Repostaje: ${it.message}") }
 
     private fun currentVehicle(): Vehicle =
         Vehicle.entries.firstOrNull { it.name == prefs.getString("vehicle", null) } ?: Vehicle.TOLEDO
@@ -700,11 +702,9 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                 ?: EnginePreset.defaultFor(v),
             gearbox = Gearbox.of(v).firstOrNull { it.name == prefs.getString(vk(v, "gearbox"), null) }
                 ?: Gearbox.defaultFor(v),
-            calibration = prefs.getFloat(vk(v, "calibration"), 1f),
             fuelPrice = prefs.getFloat("fuelPrice", 1.55f),
             lastDevice = prefs.getString("lastDevice", null),
-            loadOffset = prefs.getFloat(vk(v, "loadOffset"), -1f).takeIf { it >= 0f },
-            speedFactor = prefs.getFloat(vk(v, "speedFactor"), 1f),
+            gps = prefs.getBoolean("gps", false),
             floatMode = FloatMode.entries.firstOrNull { it.name == prefs.getString("floatMode", null) } ?: FloatMode.BOTH,
             overlayScale = prefs.getFloat("overlayScale", 1f),
             aaMessage = prefs.getBoolean("aaMessage", false),
@@ -718,41 +718,37 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
             .putString("vehicle", v.name)
             .putString(vk(v, "engineName"), s.engine.name)
             .putString(vk(v, "gearbox"), s.gearbox.name)
-            .putFloat(vk(v, "calibration"), s.calibration)
             .putFloat("fuelPrice", s.fuelPrice)
             .putString("lastDevice", s.lastDevice)
-            .putFloat(vk(v, "loadOffset"), s.loadOffset ?: -1f)
-            .putFloat(vk(v, "speedFactor"), s.speedFactor)
+            .putBoolean("gps", s.gps)
             .putString("floatMode", s.floatMode.name)
             .putFloat("overlayScale", s.overlayScale)
             .putBoolean("aaMessage", s.aaMessage)
             .apply()
     }
 
-    private fun loadTrip(): TripStats {
-        val v = currentVehicle()
-        return TripStats(
-            distanceKm = prefs.getFloat(vk(v, "tripKm"), 0f).toDouble(),
-            fuelL = prefs.getFloat(vk(v, "tripFuel"), 0f).toDouble(),
-            timeS = prefs.getFloat(vk(v, "tripTime"), 0f).toDouble(),
-            maxSpeed = prefs.getFloat(vk(v, "tripMax"), 0f),
-            maxBoost = prefs.getFloat(vk(v, "tripMaxBoost"), 0f),
-            maxRpm = prefs.getFloat(vk(v, "tripMaxRpm"), 0f),
-        )
+    private fun loadEngine(s: Settings): TelemetryEngine {
+        val v = s.vehicle
+        val e = TelemetryEngine(s.engine, s.gearbox)
+        val saved = prefs.getString(vk(v, "engineState"), null)
+        if (saved != null) e.load(saved)
+        else {
+            // Primera vez con la 3.0: se aprovecha lo calibrado y el trayecto de las versiones 2.x.
+            fun f(k: String, d: Float) = prefs.getFloat(vk(v, k), d).toDouble()
+            e.migrate(
+                speedFactor = f("speedFactor", 1f), calibration = f("calibration", 1f), zero = f("loadOffset", -1f).takeIf { it >= 0 },
+                km = f("tripKm", 0f), litres = f("tripFuel", 0f), timeS = f("tripTime", 0f),
+                maxSpeed = f("tripMax", 0f), maxBoost = f("tripMaxBoost", 0f), maxRpm = f("tripMaxRpm", 0f),
+            )
+        }
+        return e
     }
 
-    private fun saveTrip() {
-        if (_state.value.demo) return
-        val t = _state.value.trip
-        val v = _settings.value.vehicle
-        prefs.edit()
-            .putFloat(vk(v, "tripKm"), t.distanceKm.toFloat())
-            .putFloat(vk(v, "tripFuel"), t.fuelL.toFloat())
-            .putFloat(vk(v, "tripTime"), t.timeS.toFloat())
-            .putFloat(vk(v, "tripMax"), t.maxSpeed)
-            .putFloat(vk(v, "tripMaxBoost"), t.maxBoost)
-            .putFloat(vk(v, "tripMaxRpm"), t.maxRpm)
-            .apply()
+    private fun saveEngine() {
+        if (demoEngine != null) return
+        // El coche sale del propio motor de cálculo: así nunca se guarda lo de un coche en el otro.
+        val e = engine
+        prefs.edit().putString(vk(e.vehicle, "engineState"), e.save()).apply()
     }
 
     override fun onCleared() {
@@ -767,12 +763,11 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-        private const val VOLTAGE = -1
         const val HISTORY_POINTS = 120
         private const val CSV_MAX_ROWS = 7200
         private const val MAX_RETRIES = 3
         // Una reconexión por línea K (ATZ + búsqueda de protocolo + ajuste de tiempos) puede tardar ~30 s.
-        private const val GAP_HOLD_MS = 45_000L
+        private const val SILENT_S = 45.0
         private val OBD_HINTS = listOf("OBD", "ELM", "V-LINK", "VLINK", "KONNWEI", "VGATE", "ICAR", "CAR")
     }
 }

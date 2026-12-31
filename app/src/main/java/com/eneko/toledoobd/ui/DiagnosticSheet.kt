@@ -44,8 +44,6 @@ import com.eneko.toledoobd.ui.components.Caption
 import com.eneko.toledoobd.ui.theme.Dash
 import com.eneko.toledoobd.ui.theme.Rajdhani
 
-private val body = TextStyle(fontFamily = Rajdhani, fontSize = 16.sp, color = Dash.Text)
-private val dim = TextStyle(fontFamily = Rajdhani, fontSize = 14.sp, color = Dash.TextDim)
 
 @Composable
 fun DiagnosticSheet(

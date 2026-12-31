@@ -62,6 +62,7 @@ import com.eneko.toledoobd.DashboardViewModel
 import com.eneko.toledoobd.data.Gearbox
 import com.eneko.toledoobd.data.Settings
 import com.eneko.toledoobd.data.Vehicle
+import com.eneko.toledoobd.engine.Phys
 import com.eneko.toledoobd.ui.components.AnalogGauge
 import com.eneko.toledoobd.ui.components.ArcMeter
 import com.eneko.toledoobd.ui.components.BigNumber
@@ -83,6 +84,8 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private fun f1(v: Float) = String.format(Locale.getDefault(), "%.1f", v)
+/** Margen en %, con un decimal si es pequeño. */
+private fun pct(rel: Float) = if (rel < 0.03f) f1(rel * 100) else "%.0f".format(rel * 100)
 private fun f2(v: Float) = String.format(Locale.getDefault(), "%.2f", v)
 
 @Composable
@@ -96,6 +99,9 @@ fun DashboardScreen(
     onDtc: () -> Unit,
     onDiag: () -> Unit,
     onResetTrip: () -> Unit,
+    onRefuel: () -> Unit,
+    onPrecision: () -> Unit,
+    onSensors: () -> Unit,
 ) {
     val vehicle = settings.vehicle
     val RPM_MAX = vehicle.rpmMax
@@ -133,9 +139,9 @@ fun DashboardScreen(
         else rpmAnim.animateTo(s.live.rpm, if (rpmMs == 0) needleSpring else tween(rpmMs, easing = LinearEasing))
     }
     LaunchedEffect(s.live.speed, intro) {
-        // La velocidad no se lee en todos los ciclos: su tramo dura lo que tarda en repetirse.
+        // La velocidad sale fusionada con las rpm, así que se renueva al mismo ritmo.
         if (intro) speedAnim.snapTo(0f)
-        else speedAnim.animateTo(s.live.speed, if (rpmMs == 0) needleSpring else tween((rpmMs * s.speedEveryCycles).coerceAtMost(1600), easing = LinearEasing))
+        else speedAnim.animateTo(s.live.speed, if (rpmMs == 0) needleSpring else tween(rpmMs, easing = LinearEasing))
     }
     val rpmFrac = if (intro) sweep.value else rpmAnim.value / RPM_MAX
     val speedFrac = if (intro) sweep.value else speedAnim.value / SPEED_MAX
@@ -191,8 +197,10 @@ fun DashboardScreen(
                     ConsumptionPanel(s, vehicle)
                     MetersPanel(s, vehicle)
                     TripPanel(s, settings) { confirmReset = true }
+                    TankPanel(s, onRefuel)
+                    PrecisionPanel(s, settings, onPrecision)
                     HistoryPanel(s)
-                    Footer(s)
+                    Footer(s, onSensors)
                 }
                 speedGauge(Modifier.weight(0.34f).then(gaugeIn))
             }
@@ -220,8 +228,10 @@ fun DashboardScreen(
                 ConsumptionPanel(s, vehicle)
                 MetersPanel(s, vehicle)
                 TripPanel(s, settings) { confirmReset = true }
+                TankPanel(s, onRefuel)
+                PrecisionPanel(s, settings, onPrecision)
                 HistoryPanel(s)
-                Footer(s)
+                Footer(s, onSensors)
             }
         }
     }
@@ -324,7 +334,7 @@ private fun ConsumptionPanel(s: DashState, vehicle: Vehicle) {
     val avg = s.trip.avgL100
     Panel(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Caption(if (moving) "Consumo instantáneo" else "Consumo al ralentí", Modifier.weight(1f))
+            Caption(if (s.cut) "En retención · no gasta" else if (moving) "Consumo instantáneo" else "Consumo al ralentí", Modifier.weight(1f), color = if (s.cut) Dash.Green else Dash.TextDim)
             Caption(if (moving) "L/100 km" else "L/h", color = Dash.Red)
         }
         Row(verticalAlignment = Alignment.Bottom) {
@@ -338,6 +348,12 @@ private fun ConsumptionPanel(s: DashState, vehicle: Vehicle) {
             StatTile("Media", avg?.let { f1(it) } ?: "--", "L/100", Modifier.weight(1f), accent = avg?.let { consumptionColor(it, vehicle.ecoGood, vehicle.ecoBad) } ?: Dash.Text)
             StatTile("Caudal", f2(s.instLph), "L/h", Modifier.weight(1f))
             StatTile("Carga", s.live.load?.let { "${it.toInt()}" } ?: "--", "%", Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            StatTile("Margen", if (s.trip.relSd > 0f) "±" + pct(s.trip.relSd) else "--", "%", Modifier.weight(1f))
+            StatTile("Potencia", s.powerCv?.let { "${it.toInt()}" } ?: "--", "CV est.", Modifier.weight(1f))
+            StatTile("Par", s.torqueNm?.let { "${it.toInt()}" } ?: "--", "Nm est.", Modifier.weight(1f))
         }
     }
 }
@@ -412,10 +428,55 @@ private fun TripPanel(s: DashState, settings: Settings, onReset: () -> Unit) {
                 accent = if (t.maxBoost > 0f) Dash.RedSoft else Dash.Text,
             )
             StatTile("Rpm máx", t.maxRpm.toInt().toString(), "rpm", Modifier.weight(1f))
-            Spacer(Modifier.weight(1f))
+            StatTile("Pot. máx", if (t.maxPowerCv > 0f) t.maxPowerCv.toInt().toString() else "--", "CV est.", Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            StatTile("Parado", f2(t.idleL.toFloat()), "L", Modifier.weight(1f))
+            StatTile("Retención", f1(t.cutKm.toFloat()), "km", Modifier.weight(1f))
+            StatTile("CO₂", f1((t.fuelL * Phys.CO2_KG_PER_L).toFloat()), "kg", Modifier.weight(1f))
         }
     }
 }
+
+@Composable
+private fun TankPanel(s: DashState, onRefuel: () -> Unit) {
+    val t = s.tank
+    Panel(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Caption("Depósito", Modifier.weight(1f))
+            TextButton(onClick = onRefuel) { Text("HE REPOSTADO", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold) }
+        }
+        if (!t.started) {
+            Text(
+                "Llena a tope y pulsa HE REPOSTADO. Desde ahí verás la autonomía, y en cada lleno el consumo se calibra solo.",
+                style = TextStyle(fontFamily = Rajdhani, fontSize = 14.sp, color = Dash.TextDim),
+            )
+        } else Row(Modifier.fillMaxWidth()) {
+            StatTile("Autonomía", t.rangeKm?.let { "%.0f".format(it) } ?: "--", "km", Modifier.weight(1f), accent = if ((t.rangeKm ?: 999.0) < 80) Dash.Amber else Dash.Text)
+            StatTile("Quedan", t.leftL?.let { f1(it.toFloat()) } ?: "--", "L", Modifier.weight(1f))
+            StatTile("Desde el lleno", "%.0f".format(t.km), "km", Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun PrecisionPanel(s: DashState, settings: Settings, onOpen: () -> Unit) {
+    val p = s.precision
+    Panel(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Caption("Precisión", Modifier.weight(1f))
+            TextButton(onClick = onOpen) { Text("MEJORAR", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold) }
+        }
+        Row(Modifier.fillMaxWidth()) {
+            StatTile("Km y velocidad", "±" + pct(p.distanceSd.toFloat()), "%", Modifier.weight(1f), accent = level(p.distanceSd, 0.01, 0.03))
+            StatTile("Gasoil", "±" + pct(p.fuelSd.toFloat()), "%", Modifier.weight(1f), accent = level(p.fuelSd, 0.05, 0.11))
+            StatTile("GPS", if (!settings.gps) "NO" else if (p.gpsFresh) "OK" else "--", "", Modifier.weight(1f), accent = if (p.gpsFresh) Dash.Green else Dash.TextDim)
+        }
+    }
+}
+
+private fun level(sd: Double, good: Double, fair: Double) = if (sd <= good) Dash.Green else if (sd <= fair) Dash.Amber else Dash.RedSoft
 
 @Composable
 private fun HistoryPanel(s: DashState) {
@@ -433,8 +494,11 @@ private fun HistoryPanel(s: DashState) {
 }
 
 @Composable
-private fun Footer(s: DashState) {
+private fun Footer(s: DashState, onSensors: () -> Unit) {
     val proto = (s.conn as? ConnState.Connected)?.protocol
+    if (proto != null) TextButton(onClick = onSensors, modifier = Modifier.fillMaxWidth()) {
+        Text("VER TODOS LOS SENSORES DE LA CENTRALITA", color = Dash.TextDim, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
+    }
     Text(
         listOfNotNull(
             "Consumo: ${s.fuelSource.label}",

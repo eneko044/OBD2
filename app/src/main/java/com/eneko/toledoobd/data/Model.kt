@@ -1,7 +1,5 @@
 package com.eneko.toledoobd.data
 
-import kotlin.math.abs
-
 /** Lectura instantánea de la centralita (null = no disponible). */
 data class LiveData(
     val rpm: Float = 0f,
@@ -14,6 +12,9 @@ data class LiveData(
     val maf: Float? = null,
     val fuelRateLph: Float? = null,
     val voltage: Float? = null,
+    /** Mezcla medida por la sonda de banda ancha (1 = estequiométrica). */
+    val lambda: Float? = null,
+    val ambient: Float? = null,
 ) {
     /** Presión de turbo relativa en bar. */
     val boostBar: Float?
@@ -24,6 +25,7 @@ enum class FuelSource(val label: String) {
     NONE("Sin datos"),
     FUEL_RATE("PID caudal combustible"),
     LOAD("Estimado por carga motor"),
+    LAMBDA("Caudalímetro + sonda lambda"),
     MAF("Estimado por caudalímetro"),
 }
 
@@ -44,12 +46,17 @@ enum class Vehicle(
     /** Consumo por debajo del cual se pinta verde y a partir del cual rojo (L/100 km). */
     val ecoGood: Float,
     val ecoBad: Float,
+    /** Datos para el balance de energía: masa en marcha con conductor (kg), Cx·S (m²), rodadura. */
+    val massKg: Double,
+    val cdA: Double,
+    val crr: Double,
+    val tankL: Double,
 ) {
     // 1.9 TDI VE: ralentí ~900, turbo de serie ~1,0 bar (Stage 1 ~1,3)
-    TOLEDO("SEAT TOLEDO 1.9 TDI", "TOLEDO TDI", 5000f, 4500f, 220f, 0.4745f, 900f, 2.0f, 1.6f, 5.5f, 9f),
+    TOLEDO("SEAT TOLEDO 1.9 TDI", "TOLEDO TDI", 5000f, 4500f, 220f, 0.4745f, 900f, 2.0f, 1.6f, 5.5f, 9f, 1400.0, 0.64, 0.0105, 55.0),
 
     // M47N2/N47 common rail: ralentí ~780, turbo de geometría variable hasta ~1,5 bar de serie
-    BMW_E60("BMW 520d E60", "BMW 520d", 5000f, 4500f, 260f, 0.4988f, 780f, 2.5f, 1.9f, 6.5f, 10f),
+    BMW_E60("BMW 520d E60", "BMW 520d", 5000f, 4500f, 260f, 0.4988f, 780f, 2.5f, 1.9f, 6.5f, 10f, 1660.0, 0.63, 0.0105, 70.0),
 }
 
 /** Motores de cada coche. maxIqMg ≈ inyección máxima por cilindro y ciclo (orientativa). */
@@ -115,172 +122,24 @@ data class Settings(
     /** Tamaño de la ventana pequeña superpuesta (1 = normal). */
     val overlayScale: Float = 1f,
     val gearbox: Gearbox = Gearbox.TOLEDO_02J,
-    val calibration: Float = 1.0f,
     val fuelPrice: Float = 1.55f,
     val lastDevice: String? = null,
-    /** Carga (%) que marca la ECU con inyección cero (en retención). null = aún sin aprender. */
-    val loadOffset: Float? = null,
-    /** Corrige la velocidad OBD (y con ella distancia y L/100) para que cuadre con los km reales. */
-    val speedFactor: Float = 1f,
+    /** Usar el GPS del móvil para calibrar velocidad y distancia. */
+    val gps: Boolean = false,
     /** Android Auto: consumo también como "mensaje" en la tarjeta de encima de la música (experimental). */
     val aaMessage: Boolean = false,
 ) {
     val vehicle: Vehicle get() = engine.vehicle
-
-    companion object {
-        /** Nuevo factor de velocidad a partir de los km que contó la app y los reales del trayecto. */
-        fun speedFactorFrom(current: Float, appKm: Double, realKm: Float): Float? {
-            if (appKm < 5.0 || realKm <= 0f) return null
-            val f = (current * realKm / appKm).toFloat()
-            return f.takeIf { it in 0.8f..1.25f }
-        }
-    }
 }
 
-/**
- * Cálculo de consumo para un diésel sin PID de caudal de combustible.
- *
- * En los diésel el PID 04 (carga calculada) representa la cantidad inyectada respecto
- * al máximo, así que: mg/embolada ≈ carga · IQmáx. Con 4 cilindros y 4 tiempos hay
- * rpm/30 inyecciones por segundo. Gasóleo: 0,835 kg/L.
- */
+/** Aire que entra en cada cilindro por ciclo (mg), con llenado fijo. Lo usa el diagnóstico de EGR. */
 object FuelModel {
-    private const val DIESEL_DENSITY_G_PER_L = 835f
-    private const val DIESEL_AFR_AVG = 22f
-
-    fun source(supported: Set<Int>): FuelSource = when {
-        0x5E in supported -> FuelSource.FUEL_RATE
-        0x04 in supported -> FuelSource.LOAD
-        0x10 in supported -> FuelSource.MAF
-        else -> FuelSource.NONE
-    }
-
-    /** Relación aire/gasoil mínima que permite el limitador de humos (λ ≈ 1,17). */
-    private const val SMOKE_AFR = 17f
     private const val VOLUMETRIC_EFF = 0.85f
 
-    /** Aire que entra en cada cilindro por ciclo (mg), a partir de presión y temperatura de admisión. */
     fun airPerStrokeMg(d: LiveData, cylVolumeL: Float = Vehicle.TOLEDO.cylVolumeL): Float? {
         val map = d.mapKpa ?: return null
         val tK = (d.intakeTemp ?: 30f) + 273.15f
         return VOLUMETRIC_EFF * map * 1000f * (cylVolumeL / 1000f) / (287f * tK) * 1_000_000f
-    }
-
-    fun maxInjectionMg(d: LiveData, s: Settings): Float {
-        val byCurve = s.engine.maxIqMg * FullLoadCurve.shape(d.rpm)
-        val air = airPerStrokeMg(d, s.vehicle.cylVolumeL) ?: return byCurve
-        return minOf(air / SMOKE_AFR, s.engine.maxIqMg)
-    }
-
-    fun litersPerHour(d: LiveData, source: FuelSource, s: Settings): Float {
-        if (d.rpm < 300f) return 0f
-        val lph = when (source) {
-            FuelSource.FUEL_RATE -> d.fuelRateLph ?: 0f
-            FuelSource.LOAD -> {
-                val load = d.load ?: return 0f
-                // La EDC15 no marca 0 % con inyección cero: se descuenta la carga de retención.
-                val zero = s.loadOffset ?: 0f
-                val frac = ((load - zero) / (100f - zero)).coerceIn(0f, 1f)
-                // La EDC15 da la carga como % de la inyección máxima permitida en ese momento,
-                // que la limita el aire que entra (limitador de humos). Con la presión del
-                // colector se calcula ese aire; si no hay dato, se usa la curva típica por rpm.
-                val iqMg = frac * maxInjectionMg(d, s)
-                val gramsPerSec = iqMg * d.rpm / 30f / 1000f
-                gramsPerSec * 3600f / DIESEL_DENSITY_G_PER_L
-            }
-            FuelSource.MAF -> {
-                val maf = d.maf ?: return 0f
-                maf / DIESEL_AFR_AVG * 3600f / DIESEL_DENSITY_G_PER_L
-            }
-            FuelSource.NONE -> 0f
-        }
-        return lph * s.calibration
-    }
-}
-
-/**
- * Forma de la curva de inyección a plena carga de un 1.9 TDI PD/VE (limitador de humos y par),
- * normalizada a 1 en el máximo (~1900-2500 rpm). Al ralentí el máximo permitido es la mitad.
- */
-object FullLoadCurve {
-    private val rpm = floatArrayOf(800f, 1000f, 1250f, 1500f, 1750f, 2000f, 2500f, 3000f, 3500f, 4000f, 4500f)
-    private val k = floatArrayOf(0.48f, 0.55f, 0.68f, 0.84f, 0.97f, 1.0f, 0.98f, 0.90f, 0.77f, 0.65f, 0.52f)
-
-    fun shape(r: Float): Float {
-        if (r <= rpm.first()) return k.first()
-        if (r >= rpm.last()) return k.last()
-        val i = rpm.indexOfFirst { it >= r }
-        val t = (r - rpm[i - 1]) / (rpm[i] - rpm[i - 1])
-        return k[i - 1] + (k[i] - k[i - 1]) * t
-    }
-}
-
-/**
- * Aprende qué carga marca la centralita cuando no inyecta nada: en retención
- * (marcha metida, pie fuera del acelerador) el diésel corta la inyección, así que
- * la carga mínima vista decelerando en marcha es el "cero" real.
- */
-class LoadOffsetLearner(initial: Float?) {
-    var offset: Float? = initial
-        private set
-    private var lastSpeed = -1f
-    private var slowingDown = false
-    private var streak = 0
-    private var streakMax = 0f
-
-    /** Devuelve true si el valor aprendido ha cambiado. */
-    fun feed(d: LiveData): Boolean {
-        // La velocidad no se lee en todos los ciclos: la tendencia se decide cuando cambia.
-        if (lastSpeed >= 0f && d.speed != lastSpeed) slowingDown = d.speed < lastSpeed
-        lastSpeed = d.speed
-        val load = d.load
-        val coasting = slowingDown && d.speed >= 25f && d.rpm >= 1200f && (d.boostBar ?: 0f) < 0.15f
-        if (load == null || !coasting) {
-            streak = 0
-            return false
-        }
-        streakMax = if (streak == 0) load else maxOf(streakMax, load)
-        streak++
-        // ~2 s seguidos en retención: se toma la mayor de esas lecturas para evitar picos sueltos.
-        if (streak >= 4 && (offset == null || streakMax < offset!! - 0.1f) && streakMax < 40f) {
-            offset = streakMax
-            return true
-        }
-        return false
-    }
-
-    /** Cambia el valor de partida (al cambiar de coche). */
-    fun restore(value: Float?) {
-        reset()
-        offset = value
-    }
-
-    fun reset() {
-        offset = null
-        streak = 0
-        lastSpeed = -1f
-        slowingDown = false
-    }
-}
-
-/** Marcha estimada a partir de la relación km/h por cada 1000 rpm y la tabla de la caja. */
-object GearEstimator {
-    fun gear(rpm: Float, speed: Float, box: Gearbox = Gearbox.TOLEDO_02J): Int? {
-        if (speed < 4f || rpm < 600f) return null
-        val table = box.kmhPer1000
-        val ratio = speed / (rpm / 1000f)
-        var best = -1
-        var bestErr = Float.MAX_VALUE
-        table.forEachIndexed { i, r ->
-            val err = abs(ratio - r) / r
-            if (err < bestErr) {
-                bestErr = err
-                best = i
-            }
-        }
-        // Tolerancia según lo juntas que estén las marchas (en 6 velocidades 5ª y 6ª están a ~20 %).
-        val minStep = (1 until table.size).minOf { table[it] / table[it - 1] } - 1f
-        return if (bestErr < minOf(0.13f, minStep * 0.45f)) best + 1 else null
     }
 }
 
@@ -291,21 +150,16 @@ data class TripStats(
     val maxSpeed: Float = 0f,
     val maxBoost: Float = 0f,
     val maxRpm: Float = 0f,
+    /** Segundos en movimiento, litros gastados parado y km en retención (consumo cero). */
+    val movingS: Double = 0.0,
+    val idleL: Double = 0.0,
+    val cutKm: Double = 0.0,
+    val maxPowerCv: Float = 0f,
+    /** Margen relativo (1σ) del consumo medio: 0,05 = ±5 %. */
+    val relSd: Float = 0f,
 ) {
     val avgL100: Float? get() = if (distanceKm > 0.3) (fuelL / distanceKm * 100).toFloat() else null
     val avgSpeed: Float? get() = if (timeS > 30) (distanceKm / (timeS / 3600)).toFloat() else null
-
-    fun add(speed: Float, rpm: Float, lph: Float, boost: Float?, dtS: Double): TripStats {
-        if (rpm < 300f) return this
-        return copy(
-            distanceKm = distanceKm + speed * dtS / 3600.0,
-            fuelL = fuelL + lph * dtS / 3600.0,
-            timeS = timeS + dtS,
-            maxSpeed = maxOf(maxSpeed, speed),
-            maxBoost = maxOf(maxBoost, boost ?: 0f),
-            maxRpm = maxOf(maxRpm, rpm),
-        )
-    }
 }
 
 /** Descripción breve de códigos genéricos habituales en el 1.9 TDI. */

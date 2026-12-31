@@ -78,8 +78,8 @@ private val previewState = DashState(
     trip = TripStats(distanceKm = 40.0, fuelL = 2.0),
 )
 
-private val body = TextStyle(fontFamily = Rajdhani, fontSize = 16.sp, color = Dash.Text)
-private val dim = TextStyle(fontFamily = Rajdhani, fontSize = 14.sp, color = Dash.TextDim)
+internal val body = TextStyle(fontFamily = Rajdhani, fontSize = 16.sp, color = Dash.Text)
+internal val dim = TextStyle(fontFamily = Rajdhani, fontSize = 14.sp, color = Dash.TextDim)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -144,19 +144,12 @@ fun DevicePickerSheet(devices: List<BtDevice>, lastDevice: String?, onPick: (BtD
 @Composable
 fun SettingsSheet(
     settings: Settings,
-    tripFuel: Double,
     log: List<String>,
     onVehicle: (Vehicle) -> Unit,
     onEngine: (EnginePreset) -> Unit,
     onGearbox: (Gearbox) -> Unit,
-    onCalibration: (Float) -> Unit,
     onFuelPrice: (Float) -> Unit,
-    onRefuel: (Float) -> Boolean,
-    tripKm: Double,
-    onRealKm: (Float) -> Boolean,
-    onSpeedFactor: (Float) -> Unit,
-    onResetSpeedFactor: () -> Unit,
-    onRelearn: () -> Unit,
+    onPrecision: () -> Unit,
     onShareCsv: () -> Unit,
     hasPip: Boolean,
     onFloatMode: (FloatMode) -> Unit,
@@ -176,8 +169,6 @@ fun SettingsSheet(
     var showLog by remember { mutableStateOf(false) }
     var showEvents by remember { mutableStateOf(false) }
     var marked by remember { mutableStateOf(false) }
-    var refuel by remember { mutableStateOf("") }
-    var refuelMsg by remember { mutableStateOf<String?>(null) }
     var price by remember { mutableStateOf(String.format(Locale.US, "%.3f", settings.fuelPrice)) }
 
     DashSheet(onDismiss) {
@@ -218,7 +209,7 @@ fun SettingsSheet(
         }
         Text(
             "Define la inyección máxima usada para estimar el consumo a partir de la carga del motor. " +
-                "Con el coche reprogramado cada mapa es distinto: calibra con un repostaje para que la cifra sea exacta.",
+                "Con el coche reprogramado cada mapa es distinto: anota los repostajes y se irá ajustando sola. Al cambiar de motor se borra la calibración del consumo.",
             style = dim,
         )
 
@@ -385,94 +376,10 @@ fun SettingsSheet(
         }
 
         Spacer(Modifier.height(18.dp))
-        Caption("Calibración del consumo")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Slider(
-                value = settings.calibration, onValueChange = onCalibration, valueRange = 0.5f..2f,
-                modifier = Modifier.weight(1f),
-                colors = SliderDefaults.colors(thumbColor = Dash.Red, activeTrackColor = Dash.Red, inactiveTrackColor = Dash.Stroke),
-            )
-            Spacer(Modifier.width(12.dp))
-            BigNumber("×" + String.format(Locale.getDefault(), "%.2f", settings.calibration), 16)
-        }
-        Text(
-            "Truco para afinarlo: llena el depósito, reinicia el trayecto, conduce normal y al volver a llenar " +
-                "escribe aquí los litros que ha cogido. La app ajusta la calibración sola.",
-            style = dim,
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = refuel, onValueChange = { refuel = it.replace(',', '.') },
-                label = { Text("Litros repostados") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.weight(1f), colors = fieldColors(),
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(
-                onClick = {
-                    val l = refuel.toFloatOrNull()
-                    refuelMsg = if (l != null && onRefuel(l)) "Calibración actualizada"
-                    else "Necesitas al menos 1 L estimado en el trayecto (ahora: %.2f L)".format(tripFuel)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Dash.Red, contentColor = Color.White),
-            ) { Text("AJUSTAR", fontFamily = Rajdhani, fontWeight = FontWeight.Bold) }
-        }
-        refuelMsg?.let { Text(it, style = dim.copy(color = Dash.Amber), modifier = Modifier.padding(top = 4.dp)) }
-
-        Spacer(Modifier.height(18.dp))
-        Caption("Corrección de velocidad y distancia")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "La velocidad que da el OBD puede no coincidir con la real. Tras un trayecto, escribe los km " +
-                    "reales (cuentakilómetros o mapa) y la app corrige velocidad, distancia y L/100.",
-                style = dim, modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(12.dp))
-            BigNumber("×" + String.format(Locale.getDefault(), "%.3f", settings.speedFactor), 16)
-        }
-        Slider(
-            value = settings.speedFactor, onValueChange = onSpeedFactor, valueRange = 0.85f..1.2f,
-            colors = SliderDefaults.colors(thumbColor = Dash.Red, activeTrackColor = Dash.Red, inactiveTrackColor = Dash.Stroke),
-        )
-        Text("También puedes moverlo a mano: si el cuadro marca 100 y la app 90, pon ×1,10.", style = dim)
-        Spacer(Modifier.height(8.dp))
-        var realKm by remember { mutableStateOf("") }
-        var kmMsg by remember { mutableStateOf<String?>(null) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = realKm, onValueChange = { realKm = it.replace(',', '.') },
-                label = { Text("Km reales (la app lleva %.1f)".format(tripKm)) }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.weight(1f), colors = fieldColors(),
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(
-                onClick = {
-                    val km = realKm.toFloatOrNull()
-                    kmMsg = if (km != null && onRealKm(km)) "Corrección aplicada. Reinicia el trayecto."
-                    else "Hacen falta al menos 5 km en el trayecto y una diferencia menor del 25 %"
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Dash.Red, contentColor = Color.White),
-            ) { Text("AJUSTAR", fontFamily = Rajdhani, fontWeight = FontWeight.Bold) }
-        }
-        kmMsg?.let { Text(it, style = dim.copy(color = Dash.Amber), modifier = Modifier.padding(top = 4.dp)) }
-        if (settings.speedFactor != 1f) {
-            TextButton(onClick = onResetSpeedFactor) {
-                Text("QUITAR CORRECCIÓN", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Spacer(Modifier.height(18.dp))
-        Caption("Cero de la carga motor")
-        Text(
-            settings.loadOffset?.let {
-                "Aprendido: la centralita marca %.1f %% sin inyectar (en retención). Se descuenta del cálculo.".format(it)
-            } ?: "Aún sin aprender. Conduciendo, suelta el acelerador con la marcha metida unos segundos y se aprende solo.",
-            style = dim,
-        )
-        TextButton(onClick = onRelearn) {
-            Text("VOLVER A APRENDER", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
+        Caption("Precisión y calibración")
+        Text("Velocidad, kilómetros y consumo: qué ha aprendido la app de tu coche y cómo afinarlo.", style = dim)
+        TextButton(onClick = onPrecision) {
+            Text("ABRIR PRECISIÓN", color = Dash.Red, fontFamily = Rajdhani, fontWeight = FontWeight.Bold)
         }
 
         Spacer(Modifier.height(18.dp))
@@ -575,7 +482,7 @@ fun DtcSheet(state: DtcState, onRead: () -> Unit, onClear: () -> Unit, onDismiss
 }
 
 @Composable
-private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+internal fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = Dash.Red,
     unfocusedBorderColor = Dash.Stroke,
     focusedLabelColor = Dash.Red,

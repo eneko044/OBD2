@@ -35,6 +35,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.eneko.toledoobd.MainActivity
 import com.eneko.toledoobd.R
 import com.eneko.toledoobd.data.overlaySizeDp
+import com.eneko.toledoobd.sensors.PhoneSensors
 import com.eneko.toledoobd.ui.PipView
 import com.eneko.toledoobd.ui.theme.Dash
 import com.eneko.toledoobd.ui.theme.ToledoTheme
@@ -128,8 +129,12 @@ class OverlayService : LifecycleService(), SavedStateRegistryOwner {
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
-        return runCatching { ServiceCompat.startForeground(this, 1, n, type) }.isSuccess
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return runCatching { ServiceCompat.startForeground(this, 1, n, 0) }.isSuccess
+        val base = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        // Con el GPS activado se declara también "ubicación" para que siga llegando con Maps delante.
+        val gps = OverlayBus.data.value?.second?.gps == true && PhoneSensors.granted(this)
+        if (gps && runCatching { ServiceCompat.startForeground(this, 1, n, base or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) }.isSuccess) return true
+        return runCatching { ServiceCompat.startForeground(this, 1, n, base) }.isSuccess
     }
 
     private fun openAppIntent() = Intent(this, MainActivity::class.java)

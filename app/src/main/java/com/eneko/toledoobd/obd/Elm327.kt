@@ -53,19 +53,6 @@ class ElmIo(
 /** El adaptador responde, pero la centralita del coche no (contacto quitado, protocolo…). */
 class EcuSilentException(msg: String) : IOException(msg)
 
-object Pid {
-    const val LOAD = 0x04
-    const val COOLANT = 0x05
-    const val MAP = 0x0B
-    const val RPM = 0x0C
-    const val SPEED = 0x0D
-    const val IAT = 0x0F
-    const val MAF = 0x10
-    const val BARO = 0x33
-    const val MODULE_VOLTAGE = 0x42
-    const val FUEL_RATE = 0x5E
-}
-
 /** Sesión OBD sobre un ELM327: inicialización, PIDs soportados y lecturas. */
 class ObdSession(private val io: ElmIo, private val log: (String) -> Unit) {
 
@@ -113,11 +100,13 @@ class ObdSession(private val io: ElmIo, private val log: (String) -> Unit) {
 
         onStep("Leyendo sensores disponibles…")
         var base = 0x00
-        while (supported.contains(base + 0x20) && base < 0x60) {
+        while (supported.contains(base + 0x20) && base < 0xA0) {
             base += 0x20
             supported += ObdParser.parseSupportedAll(io.send("01%02X".format(base), 4000), base) ?: break
         }
         log("PIDs soportados: " + supported.sorted().joinToString { "%02X".format(it) })
+
+        if (isCan) prepareCan(dpn)
 
         onStep("Optimizando velocidad de lectura…")
         val tNormal = timeRead("010C")
@@ -126,6 +115,35 @@ class ObdSession(private val io: ElmIo, private val log: (String) -> Unit) {
         fastReplies = tQuick != null && (tNormal == null || tQuick < tNormal * 0.75)
         log("Lectura normal: ${tNormal ?: "-"} ms · con sufijo: ${tQuick ?: "-"} ms · modo rápido: ${if (fastReplies) "sí" else "no"}")
         tuneTimeout(onStep)
+        if (isCan) {
+            val r = queryMany(listOf(Pid.RPM, Pid.SPEED, Pid.LOAD).filter { it in supported }, force = true)
+            batch = if (r.size >= 2) 6 else 1
+            log("Varios sensores por petición: ${if (batch > 1) "sí" else "no"}")
+        }
+    }
+
+    /** Cuántos PID caben en una petición (6 en CAN si la centralita lo admite; 1 en línea K). */
+    var batch = 1
+        private set
+
+    /** En CAN se habla solo con el motor (7E0): sin respuestas cruzadas de la caja de cambios. */
+    private suspend fun prepareCan(dpn: String) {
+        if (dpn != "6" && dpn != "8") return
+        io.send("ATSH7E0", 1500)
+        val own = ObdParser.parseSupportedAll(io.send("0100", 4000), 0x00)
+        if (own == null || Pid.RPM !in own) {
+            io.send("ATSH7DF", 1500)
+            io.send("ATAR", 1500)
+        }
+    }
+
+    suspend fun queryMany(pids: List<Int>, force: Boolean = false): Map<Int, IntArray> {
+        if (pids.size > 1 && (batch > 1 || force)) {
+            return ObdParser.parseMany(io.send("01" + pids.joinToString("") { "%02X".format(it) }, 2000), pids.toSet())
+        }
+        val out = mutableMapOf<Int, IntArray>()
+        for (p in pids) query(p)?.let { out[p] = it }
+        return out
     }
 
     /** Milisegundos que tarda una lectura de rpm, o null si no hay respuesta válida. */
